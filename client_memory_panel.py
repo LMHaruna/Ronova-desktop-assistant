@@ -1,12 +1,15 @@
 """Long-term memory and relationship settings for the companion."""
 from datetime import datetime
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLineEdit, QPlainTextEdit,
+from PySide6.QtWidgets import (QHBoxLayout, QLineEdit, QPlainTextEdit,
     QScrollArea, QVBoxLayout, QWidget)
 from client_memory import CATEGORIES, STAGES
 from client_fonts import emphasis_font
 from client_panels import AnimatedStack, SettingsRow, Switch, button, group, navigation, note
 from client_theme import themed
+from client_controls import compact_scroll
+from client_settings_views import AppearanceChoice, SettingsStatus
+from client_memory_widgets import MemoryCard
 
 SOURCES={'automatic':'自动识别','explicit':'明确记住','manual':'手动编辑','restored':'恢复旧版本','assisted':'根据修改要求整理'}
 REASONS={'baseline':'升级时保留的原记录','manual_add':'手动添加','manual_edit':'手动修改',
@@ -29,20 +32,21 @@ class MemoryPane(QWidget):
         self.pending=None; self.pending_request=False; self.request_history=[]; self.request_text=''
         self.seen_revision=-1; self.edit_id=None
         self.confirm_action='delete'
-        self.list_signature=None
+        self.list_signature=None; self.memory_cards=[]
         outer=QVBoxLayout(self); outer.setContentsMargins(0,0,0,0); outer.setSpacing(0)
         self.stack=AnimatedStack(); outer.addWidget(self.stack,1)
         self.home=QWidget(); self.editor=QWidget(); self.stages=QWidget(); self.confirmation=QWidget(); self.history=QWidget()
         for page in (self.home,self.editor,self.stages,self.confirmation,self.history): self.stack.addWidget(page)
-        self.status_label=note(''); self.status_label.setMinimumHeight(30)
+        self.status_label=SettingsStatus()
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter); outer.addWidget(self.status_label)
         layout,body=self.page(self.home,'记忆与关系',back)
         self.enabled=Switch(); self.enabled.setAccessibleName('使用长期记忆')
         self.enabled.toggled.connect(lambda value:self.run(lambda:self.main.controller.configure_memory(enabled=value)))
         self.automatic=Switch(); self.automatic.setAccessibleName('自动识别关键信息')
         self.automatic.toggled.connect(lambda value:self.run(lambda:self.main.controller.configure_memory(auto_memory=value)))
-        self.stage_row=SettingsRow('关系阶段',callback=self.choose_stage)
+        self.stage_row=SettingsRow('关系阶段',icon='memory',callback=self.choose_stage)
         self.affinity_label=note('好感度 0 / 100')
+        self.affinity_label.setStyleSheet(themed('color:$text;font-size:14px;'))
         # The single meter belongs to the main window, outside all phone pages.
         self.affinity_bar=main.affinity_bar
         affinity=QWidget(); affinity_layout=QVBoxLayout(affinity); affinity_layout.setContentsMargins(14,8,14,12)
@@ -52,7 +56,7 @@ class MemoryPane(QWidget):
             SettingsRow('自动记忆',toggle=self.automatic),self.stage_row,affinity]))
         body.addWidget(self.reset_button)
         body.addWidget(note('成功回复后，模型会在后台分析对话，并在记忆变化时整理成一段文字。后台调用可能产生费用；记忆保存在本机，对话时可供模型参考。'))
-        self.analysis_label=note(''); self.analysis_label.setMinimumHeight(32); body.addWidget(self.analysis_label)
+        self.analysis_label=SettingsStatus(); body.addWidget(self.analysis_label)
         self.count_label=note(''); body.addWidget(self.count_label)
         self.list_body=QWidget(); self.list_layout=QVBoxLayout(self.list_body)
         self.list_layout.setContentsMargins(0,0,0,0); self.list_layout.setSpacing(10)
@@ -84,7 +88,7 @@ class MemoryPane(QWidget):
         record_navigation.addWidget(self.previous_record); record_navigation.addWidget(self.record_position,1); record_navigation.addWidget(self.next_record)
         body.addLayout(record_navigation)
         body.addWidget(note('分类'))
-        self.category=QComboBox(); self.category.setAccessibleName('记忆分类')
+        self.category=AppearanceChoice(); self.category.setAccessibleName('记忆分类')
         self.category.view().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for key,label in CATEGORIES.items(): self.category.addItem(label,key)
         self.category.setStyleSheet(themed('''
@@ -114,11 +118,22 @@ class MemoryPane(QWidget):
         layout,body=self.page(self.stages,'关系阶段',self.show_home)
         self.relationship_label=note(''); body.addWidget(self.relationship_label)
         self.relationship_label.setFont(emphasis_font())
-        body.addWidget(note('生气 −20～−1：好感度为负，称呼“凡人”。\n相识 0–29：克制、有距离，称呼以“你”为主。\n熟悉达到 30：更多调侃和具体关心，同样以“你”为主。\n亲密达到 70：明显偏爱，使用专属称呼。'))
+        self.relationship_label.setStyleSheet(themed('color:$text;font-size:16px;'))
+        for title,detail in [('生气 · −20～−1','好感度为负，称呼“凡人”。'),
+                             ('相识 · 0–29','克制、有距离，称呼以“你”为主。'),
+                             ('熟悉 · 达到 30','更多调侃和具体关心，同样以“你”为主。'),
+                             ('亲密 · 达到 70','明显偏爱，使用专属称呼。')]:
+            heading=plain_note(title); heading.setStyleSheet(themed('color:$text;font-size:14px;font-weight:600;'))
+            detail_label=plain_note(detail)
+            card=QWidget(); card.setObjectName('groupCard'); card_layout=QVBoxLayout(card)
+            card_layout.setContentsMargins(14,12,14,12); card_layout.setSpacing(5)
+            card_layout.addWidget(heading); card_layout.addWidget(detail_label)
+            body.addWidget(card)
         body.addWidget(note('关系自动变化。降档有缓冲，重复内容不加分，退出或沉默不扣分。各阶段共用长期记忆。'))
-        body.addWidget(note('羁绊：满100开启誓约，完成后进入；已缔结者达到90保持或恢复，降分保留誓约。'))
+        oath_title=plain_note('羁绊与誓约'); oath_title.setFont(emphasis_font()); body.addWidget(oath_title)
+        body.addWidget(note('满 100 开启誓约，完成后进入羁绊；已缔结者达到 90 保持或恢复，降分保留誓约。'))
         self.oath_location = ('誓约入口位于陪伴聊天输入框旁的“＋”菜单。' if getattr(main,'desktop',False)
-                              else '誓约入口位于主界面立绘右下方。')
+                              else '誓约入口是主界面手机左侧的心形按钮。')
         self.oath_hint=plain_note(self.oath_location+'好感度达到100后可开启。'); body.addWidget(self.oath_hint)
         self.oath_reset=button('重置誓约',self.confirm_oath_reset,'secondaryButton'); body.addWidget(self.oath_reset)
         body.addWidget(note('亲密关系下的称呼'))
@@ -149,7 +164,7 @@ class MemoryPane(QWidget):
         layout.addWidget(navigation('‹ 返回',title,back))
         scroll=QScrollArea(); scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        compact_scroll(scroll)
         container=QWidget(); body=QVBoxLayout(container)
         body.setContentsMargins(14,10,14,18); body.setSpacing(12)
         scroll.setWidget(container); layout.addWidget(scroll,1)
@@ -274,7 +289,8 @@ class MemoryPane(QWidget):
         else: self.run(lambda:self.main.controller.delete_memory(self.delete_id) if self.delete_id else self.main.controller.clear_memories())
 
     def controls(self):
-        return (self.save_button,self.confirm_button,self.enabled,self.automatic,self.name_save,self.reset_button,self.oath_reset,self.history_button,self.load_versions_button,self.request_button)
+        return (self.save_button,self.confirm_button,self.enabled,self.automatic,self.name_save,self.reset_button,self.oath_reset,self.history_button,self.load_versions_button,self.request_button,
+                *(action for card in self.memory_cards for action in (card.edit_button,card.delete_button)))
 
     def request_change(self):
         if self.pending: return
@@ -344,14 +360,22 @@ class MemoryPane(QWidget):
         self.list_signature=signature
         while self.list_layout.count():
             old=self.list_layout.takeAt(0).widget(); old.hide(); old.deleteLater()
-        self.count_label.setText('长期记忆')
+        self.count_label.setText(f'长期记忆 · {len(records)} 条')
         self.clear_button.setEnabled(bool(records))
         self.manage_button.setEnabled(bool(records))
+        self.memory_cards=[]
         if not records:
             self.list_layout.addWidget(note('还没有长期记忆。对话后会自动整理值得记住的信息。'))
         else:
-            card=QWidget(); card.setObjectName('groupCard'); layout=QVBoxLayout(card)
-            layout.setContentsMargins(14,12,14,12)
-            # Existing records remain intact while awaiting model synthesis.
-            text=summary or '；'.join(' '.join(row['content'].split()) for row in reversed(records))
-            layout.addWidget(plain_note(text)); self.list_layout.addWidget(card)
+            if summary:
+                card=QWidget(); card.setObjectName('groupCard'); layout=QVBoxLayout(card)
+                layout.setContentsMargins(14,12,14,12)
+                layout.addWidget(plain_note('记忆摘要')); layout.addWidget(plain_note(summary))
+                self.list_layout.addWidget(card)
+            for record in records[:5]:
+                card=MemoryCard(record,CATEGORIES[record['category']],SOURCES.get(record['source'],record['source']),
+                    lambda _checked=False,row=record:self.edit(row),
+                    lambda _checked=False,key=record['id']:self.confirm_delete(key))
+                for action in (card.edit_button,card.delete_button): action.setEnabled(not self.pending)
+                self.memory_cards.append(card); self.list_layout.addWidget(card)
+            if len(records)>5: self.list_layout.addWidget(note('显示最近 5 条；点击「管理记忆」查看全部。'))

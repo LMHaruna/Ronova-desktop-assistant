@@ -1,4 +1,4 @@
-"""Render installed bond art and per-reply icons with entirely offline fixtures."""
+"""Render the bond scene and per-reply icons with entirely offline fixtures."""
 import json
 import os
 from pathlib import Path
@@ -42,9 +42,8 @@ def main():
             for width,height in ((1280,802),(960,602)):
                 window.overlay.close_page(); QTest.qWait(250)
                 window.resize(width,height); app.processEvents()
-                window.refresh(); window._portrait_transition_from=None
-                assert window.assets.stage=="bond"
-                assert window.assets.portrait_sources["bond"].name=="portrait-bond-final.png"
+                window.refresh()
+                assert controller.memory.profile()["stage"]=="bond"
                 assert window.grab().save(str(output/("bond-home-"+str(width)+".png")))
                 window.text(); QTest.qWait(260)
                 window.state=controller.snapshot(); window.text_pane.refresh(); QTest.qWait(80)
@@ -71,13 +70,13 @@ def main():
                 with controller.memory.connection:
                     controller.memory.connection.execute("UPDATE profile SET affinity=89,stage='close' WHERE id=1")
                 controller.memory.revision+=1; window.refresh()
-                assert window.assets.stage=="close"
+                assert controller.memory.profile()["stage"]=="close"
                 with controller.memory.connection:
                     controller.memory.connection.execute("UPDATE profile SET affinity=90,stage='close' WHERE id=1")
                 controller.memory.revision+=1; window.refresh()
-                assert window.assets.stage=="bond"
+                assert controller.memory.profile()["stage"]=="bond"
             assert chat.calls==0 and not controller.call.active
-            checks.extend(["selected bond source matches v3", "icons under their assistant bubble",
+            checks.extend(["icons under their assistant bubble",
                            "compact 28px hit areas with no horizontal overflow",
                            "stop enabled only for playback owner",
                            "89 falls back to close and 90 restores bond after oath",

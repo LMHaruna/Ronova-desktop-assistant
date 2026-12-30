@@ -1,10 +1,12 @@
 """The floating workspace and its right-edge dock."""
-from PySide6.QtCore import QEasingCurve, QPoint, QRect, QRectF, QSize, Qt, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QPoint, QRect, QRectF, QSize, QTimer, Qt, QVariantAnimation
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
-from PySide6.QtWidgets import QLayout, QPushButton, QWidget
+from PySide6.QtWidgets import QLayout, QPushButton, QToolButton, QWidget
 
+from client_motion import start_motion, pixel_aligned_rect
 from client_shell import WINDOW_FLAGS, FloatingPanel, constrain
-from client_theme import COLORS
+from client_theme import COLORS, themed
+from client_workspace_controls import tool_icon
 
 
 class DockOverlay(QWidget):
@@ -27,11 +29,12 @@ class DockOverlay(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if self.frame is not None:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            target = pixel_aligned_rect(painter,self.frame_rect)
             painter.setOpacity(1.-self.blend)
-            painter.drawPixmap(self.frame_rect,self.frame,QRectF(self.frame.rect()))
+            painter.drawPixmap(target,self.frame,QRectF(self.frame.rect()))
             if self.final_frame is not None:
                 painter.setOpacity(self.blend)
-                painter.drawPixmap(self.frame_rect,self.final_frame,QRectF(self.final_frame.rect()))
+                painter.drawPixmap(target,self.final_frame,QRectF(self.final_frame.rect()))
             return
         outline = QColor(COLORS['primary'])
         tint = QColor(outline)
@@ -47,10 +50,24 @@ class WorkspaceWindow(FloatingPanel):
     HANDLE_HEIGHT = 76
     HANDLE_GAP = 3
 
-    def __init__(self, pane, close_panel):
+    def __init__(self, pane, close_panel, *, launcher=None):
         super().__init__('若娜瓦加班区', pane, (920,700), close_panel, resizable=True,
                          inner_corner_radius=pane.INNER_CORNER_RADIUS)
         self.pane = pane
+        self.grip.hide()
+        self.title_label.setStyleSheet(themed('color:$muted;font-size:14px;'))
+        self.maximize = QToolButton(self)
+        self.maximize.setObjectName('workMaximize')
+        self.maximize.setFixedSize(28,28)
+        self.maximize.setToolTip('最大化 / 还原')
+        self.maximize.setAccessibleName('最大化或还原工作区')
+        self.maximize.setIcon(tool_icon('<rect x="5" y="5" width="14" height="14" rx="2"/>'))
+        self.maximize.setStyleSheet(themed('QToolButton {background:transparent;border:0;border-radius:8px;} QToolButton:hover,QToolButton:focus {background:$hover;}'))
+        self.maximize.clicked.connect(self.toggle_maximized)
+        self.layout().itemAt(0).layout().insertWidget(1,self.maximize)
+        self.launcher = launcher
+        self.avatar_position_timer = QTimer(self, singleShot=True, interval=0)
+        self.avatar_position_timer.timeout.connect(self.keep_avatar_outside_workspace)
         self.docked_screen = None
         self.snap_screen = None
         self.floating_target = None
@@ -77,6 +94,12 @@ class WorkspaceWindow(FloatingPanel):
         self.dock_motion.valueChanged.connect(self.draw_motion)
         self.dock_motion.finished.connect(self.stop_motion)
         QGuiApplication.instance().screenRemoved.connect(self.screen_removed)
+
+    def toggle_maximized(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
 
     def move_workspace(self, position):
         if self.dock_overlay.frame is not None:
@@ -135,6 +158,8 @@ class WorkspaceWindow(FloatingPanel):
     def dock(self, screen, *, animated=False):
         if self.docked_screen is not None:
             return
+        if self.isMaximized():
+            self.showNormal()
         source = self.geometry()
         frame = self.grab() if animated else None
         if frame is not None:
@@ -142,10 +167,10 @@ class WorkspaceWindow(FloatingPanel):
         self.floating_size = self.size()
         self.docked_screen = screen
         self.corner_radius = 12
-        self.title_label.setText('工作区')
         self.layout().setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.setMinimumSize(0,0)
         self.grip.hide()
+        self.maximize.hide()
         self.pane.set_docked(True)
         screen.availableGeometryChanged.connect(self.dock_area_changed)
         self.set_collapsed(False)
@@ -163,7 +188,7 @@ class WorkspaceWindow(FloatingPanel):
         self.docked_screen = None
         self.fold.hide()
         self.corner_radius = self.floating_radius
-        self.title_label.setText(self.windowTitle())
+        self.maximize.show()
         self.pane.set_docked(False)
         self.layout().setContentsMargins(self.floating_margins)
         self.layout().setSizeConstraint(QLayout.SizeConstraint.SetDefaultConstraint)
@@ -171,8 +196,9 @@ class WorkspaceWindow(FloatingPanel):
             self.resize(self.floating_size.boundedTo(self.screen().availableGeometry().size()))
         else:
             self.setGeometry(target)
-        self.grip.show()
+        self.grip.hide()
         self.update()
+        self.avatar_position_timer.start()
         if frame is not None:
             self.animate_layout(frame,source)
 
@@ -225,7 +251,7 @@ class WorkspaceWindow(FloatingPanel):
         self.draw_motion(start)
         self.dock_overlay.show()
         self.dock_overlay.raise_()
-        self.dock_motion.start()
+        start_motion(self.dock_motion)
 
     def draw_motion(self, rect):
         self.dock_overlay.frame_rect = rect
@@ -255,6 +281,7 @@ class WorkspaceWindow(FloatingPanel):
             self.pane.arrange_docked_controls(geometry.width() < 300)
         self.setGeometry(geometry)
         self.position_handle()
+        self.avatar_position_timer.start()
 
     def screen_removed(self, screen):
         if screen is self.snap_screen or self.floating_target is not None:
@@ -269,6 +296,19 @@ class WorkspaceWindow(FloatingPanel):
         self.snap_screen = self.floating_target = None
         self.stop_motion()
         super().hideEvent(event)
+        self.avatar_position_timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.avatar_position_timer.start()
+
+    def keep_avatar_outside_workspace(self):
+        if self.launcher is None:
+            return
+        if self.docked_screen is None or self.collapsed or self.isHidden():
+            self.launcher.avoid_workspace(QRect(), QRect())
+            return
+        self.launcher.avoid_workspace(self.geometry(), self.docked_screen.availableGeometry())
 
     def position_handle(self):
         self.fold.move(0,(self.height()-self.HANDLE_HEIGHT)//2)
@@ -280,7 +320,7 @@ class WorkspaceWindow(FloatingPanel):
             self.position_handle()
 
     def resize_edges(self, position):
-        return Qt.Edge(0) if self.docked_screen is not None else super().resize_edges(position)
+        return Qt.Edge(0) if self.docked_screen is not None or self.isMaximized() else super().resize_edges(position)
 
     def panel_rect(self):
         rect = super().panel_rect()

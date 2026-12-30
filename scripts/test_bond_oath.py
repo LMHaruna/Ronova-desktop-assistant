@@ -345,7 +345,7 @@ class OathUiTests(OathControllerFixture,unittest.TestCase):
         self.assertTrue(dialog.isVisible()); self.assertEqual(dialog.primary.text(),'返回日常')
         self.assertEqual(dialog.scene.picture.cacheKey(), dialog.assets.ending_image.cacheKey())
         dialog.primary.click(); self.wait(lambda:not dialog.isVisible())
-        self.window.refresh(); self.assertEqual(self.window.assets.stage,'bond')
+        self.window.refresh(); self.assertEqual(self.controller.memory.profile()['stage'],'bond')
         self.assertEqual(self.controller.memory.profile()['stage'],'bond')
 
     def test_ui_failed_save_shows_retry_and_preserves_cancel(self):

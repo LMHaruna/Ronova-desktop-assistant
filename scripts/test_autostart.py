@@ -35,8 +35,8 @@ class LoginStartupTests(unittest.TestCase):
     def test_unicode_paths_with_spaces_use_windowless_python_and_absolute_script(self):
         command=self.startup.command()
         self.assertEqual(command,
-            f'"{self.root / "runtime/voice-venv/Scripts/pythonw.exe"}" -EsB -X utf8 '
-            f'"{self.root / "client_app.py"}" --autostart')
+            f'"{self.root.resolve() / "runtime/voice-venv/Scripts/pythonw.exe"}" -EsB -X utf8 '
+            f'"{self.root.resolve() / "client_app.py"}" --autostart')
 
     def test_enable_is_idempotent_disable_only_removes_our_current_user_value(self):
         values={'OtherApplication':('unrelated.exe',client_autostart.winreg.REG_SZ)}

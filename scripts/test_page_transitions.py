@@ -5,12 +5,13 @@ from pathlib import Path
 import time
 from unittest.mock import patch
 
-from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 import test_model_providers as fixtures
+from client_motion import pixel_aligned_rect
 from client_panels import AnimatedStack, PageTransition
 from client_theme import COLORS
 
@@ -25,6 +26,23 @@ class TransitionFrames(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app=QApplication.instance() or QApplication([])
+
+    def test_snapshot_bounds_align_to_device_pixels_at_fractional_scaling(self):
+        image = QImage(240, 300, QImage.Format.Format_ARGB32_Premultiplied)
+        for scale in (1, 1.25, 1.5, 1.75):
+            with self.subTest(scale=scale):
+                image.setDevicePixelRatio(scale)
+                painter = QPainter(image)
+                try:
+                    painter.translate(0.23, 0.31)
+                    rect = QRectF(5.75, 7.3, 29.6, 44.21)
+                    transform = painter.deviceTransform()
+                    original = transform.mapRect(rect)
+                    aligned = transform.mapRect(pixel_aligned_rect(painter, rect))
+                    for coord, before in zip(aligned.getCoords(), original.getCoords()):
+                        self.assertAlmostEqual(coord, round(before))
+                finally:
+                    painter.end()
 
     def test_complete_frames_blend_without_revealing_the_underlying_page(self):
         host=QWidget(); host.resize(80,100); host.setStyleSheet('background:blue'); host.show()
@@ -134,6 +152,23 @@ class PhoneNavigation(unittest.TestCase):
             self.assertEqual(overlay.page,target)
             self.assertEqual(overlay.phase,'hidden' if target is None else 'shown')
         self.assertFalse(self.controller.call.active)
+
+    def test_companion_text_uses_live_layout_after_resize(self):
+        window = self.window
+        overlay = window.overlay
+        window.text()
+        settle(overlay.transition)
+        font_size = window.text_pane.input.font().pixelSize()
+        for size in ((1280, 802), (960, 602)):
+            with self.subTest(size=size):
+                window.resize(*size)
+                self.app.processEvents()
+                self.assertTrue(overlay.viewportTransform().isIdentity())
+                self.assertEqual(overlay.surface.size(), overlay.viewport().size())
+                self.assertEqual(window.text_pane.input.font().pixelSize(), font_size)
+                for control in (window.text_pane.input, window.text_pane.send):
+                    bounds = control.rect().translated(control.mapTo(overlay.surface, QPoint()))
+                    self.assertTrue(overlay.surface.rect().contains(bounds))
 
     def test_reopening_settings_while_returning_to_call_updates_its_return_destination(self):
         window=self.window; overlay=window.overlay

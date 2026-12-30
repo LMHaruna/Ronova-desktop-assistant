@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import wave
 
-from chat_client import CHAT_COMPLETION_URL, MAX_MODEL, ChatClient, ChatConfig, ChatError
+from chat_client import CHAT_COMPLETION_URL, MAX_MODEL, QWEN4_MAX, ChatClient, ChatConfig, ChatError
 from client_credentials import crypt
 from client_models import ClientModels, ModelProfile
 from client_controller import DesktopController
@@ -21,7 +21,7 @@ from client_calls import CallPlanner
 from client_companion import SemanticAnalyzer
 from client_fixtures import FakeCall, FakeVoice, FakeAnalyzer, fake_router
 from local_voice import LocalVoice
-from qwen_realtime import FLASH_MODEL, MODEL as PLUS_MODEL
+from qwen_realtime import FLASH_MODEL, MODEL as PLUS_MODEL, REALTIME_URL
 from qwen_tts_next import RONOVA_REFERENCE, TTS_NEXT, TTS_NEXT_URL, TTSNextConfig, TTSNextVoice, synthesize
 from test_qwen_calm import Socket
 from test_realtime_voice import Player
@@ -93,8 +93,51 @@ class ProviderProfiles(unittest.TestCase):
         reloaded=ClientModels(self.directory.name)
         self.assertTrue(reloaded.warning); self.assertTrue(all(not p.api_key for p in reloaded.snapshot().values()))
 
+    def test_single_legacy_qwen_key_supplies_missing_builtin_profiles_but_never_a_custom_host(self):
+        profiles = {name:replace(profile,api_key='') for name,profile in self.models.snapshot().items()}
+        profiles.pop('qwen4_max')
+        profiles['qwen_flash'] = replace(profiles['qwen_flash'],api_key='fixture-shared',voice=FLASH_MODEL+'-ronova-test')
+        profiles['gpt'] = ModelProfile('foreign-model','https://customer.example/v1','fixture-custom')
+        payload = {'version':2,'profiles':{name:asdict(profile) for name,profile in profiles.items()}}
+        self.models.path.parent.mkdir(parents=True,exist_ok=True)
+        self.models.path.write_bytes(crypt(json.dumps(payload).encode()))
+        loaded = ClientModels(self.directory.name)
+        self.assertEqual(loaded.qwen_credentials(),('fixture-shared',()))
+        for name in ('qwen','qwen_flash','qwen_max','qwen4_max',TTS_NEXT):
+            self.assertEqual(loaded.config(name).api_key,'fixture-shared')
+        self.assertEqual(loaded.config('gpt').api_key,'fixture-custom')
+        self.assertEqual(loaded.config('qwen_flash').voice, FLASH_MODEL+'-ronova-test')
+
+    def test_different_legacy_keys_are_not_silently_replaced(self):
+        self.models.commit(self.models.prepare('qwen',replace(self.models.snapshot()['qwen'],api_key='fixture-realtime')))
+        loaded = ClientModels(self.directory.name)
+        key, choices = loaded.qwen_credentials()
+        self.assertFalse(key)
+        self.assertIn('qwen',choices)
+        self.assertEqual(loaded.config('qwen').api_key,'fixture-realtime')
+        self.assertEqual(loaded.config('qwen_max').api_key,'legacy-gpt')
+
 
 class ProviderTransport(unittest.TestCase):
+    def test_reasoning_levels_are_sent_for_supported_models(self):
+        for model,provider,effort in (('qwen3.8-flash','custom','medium'),
+                                      (MAX_MODEL,'custom','xhigh'),
+                                      (QWEN4_MAX,'custom','high'),
+                                      ('deepseek-flash','deepseek','max')):
+            with self.subTest(model=model):
+                post = Mock(return_value=Response())
+                chat = ChatClient(post=post,config=ChatConfig(model,'https://example.test/v1','fixture-key',provider,effort))
+                try:
+                    chat.reply('测试')
+                    body = post.call_args.kwargs['json']
+                    self.assertEqual(body['reasoning_effort'],effort)
+                    if provider == 'deepseek':
+                        self.assertEqual(body['thinking'],{'type':'enabled'})
+                    else:
+                        self.assertIs(body['enable_thinking'],True)
+                finally:
+                    chat.close()
+
     def test_unpurchased_model_surfaces_permission_error_without_provider_body(self):
         response = Response(status=403)
         response.iter_content = Mock(return_value=iter([
@@ -107,7 +150,7 @@ class ProviderTransport(unittest.TestCase):
         self.assertNotIn('sensitive',str(failure.exception))
 
     def test_qwen_text_models_request_fast_mode_without_injecting_options_into_other_custom_models(self):
-        for model in ('qwen3.8-flash',MAX_MODEL,'customer-llm'):
+        for model in ('qwen3.8-flash',MAX_MODEL,QWEN4_MAX,'customer-llm'):
             post=Mock(return_value=Response())
             chat=ChatClient(post=post,config=ChatConfig(model,'https://example.test/v1','fixture-key'))
             try:
@@ -290,6 +333,67 @@ class ProviderDesktop(unittest.TestCase):
         self.assertEqual(restored.config('qwen_flash').voice,voice_id)
         self.assertNotEqual(restored.config('qwen').voice,voice_id)
 
+    def test_plus_reuses_cloud_voice_and_persists_it_without_reenrollment(self):
+        models = self.controller.models
+        voice_id = PLUS_MODEL + '-ronova-fixture'
+        socket = Socket()
+        with (patch('qwen_voice_clone.VoiceEnrollment.find_ready_ronova_voice',return_value=voice_id) as lookup,
+              patch('qwen_voice_clone.VoiceEnrollment.create_from_sample') as create):
+            for _ in range(2):
+                self.assertTrue(self.controller.configure_model('qwen',PLUS_MODEL,REALTIME_URL,'fixture-plus').result(4))
+            lookup.assert_called_once_with(PLUS_MODEL)
+            create.assert_not_called()
+            qwen, _voice = self.controller.router.backends['qwen']
+            with patch.object(qwen,'connector',return_value=socket):
+                self.assertEqual(self.send('你好。').backend,'qwen')
+            self.assertEqual(socket.sent[0]['session']['voice'],voice_id)
+        restored = ClientModels(self.directory.name)
+        self.assertEqual(restored.config('qwen').voice,voice_id)
+
+    def test_saving_provider_keys_updates_cached_backends_and_survives_restart(self):
+        self.select('deepseek')
+        router = self.controller.router
+        voices = {model:model+'-ronova-test' for model in (PLUS_MODEL,FLASH_MODEL)}
+        with (patch('qwen_voice_clone.VoiceEnrollment.find_ready_ronova_voice',
+                    side_effect=lambda model,preferred='':voices[model]) as lookup,
+              patch('qwen_voice_clone.VoiceEnrollment.create_from_sample') as create):
+            self.assertTrue(self.controller.configure_provider_key('qwen','one-qwen-key').result(5))
+            self.assertTrue(self.controller.configure_provider_key('qwen','one-qwen-key').result(5))
+            self.assertTrue(self.controller.configure_provider_key('deepseek','one-deepseek-key').result(5))
+            self.assertEqual(lookup.call_count,2)
+            create.assert_not_called()
+        self.assertEqual(router.selected,'deepseek')
+        self.assertEqual(router.backends['deepseek'][0].config.key(),'one-deepseek-key')
+        self.assertEqual(router.backends['qwen'][0].config.key(),'one-qwen-key')
+        self.assertEqual(router.backends['qwen'][1].config.voice,voices[PLUS_MODEL])
+        restored = ClientModels(self.directory.name)
+        for engine in ('qwen','qwen_flash','qwen_max','qwen4_max','gpt',TTS_NEXT):
+            self.assertEqual(restored.config(engine).api_key,'one-qwen-key')
+        self.assertEqual(restored.config('qwen_flash').voice,voices[FLASH_MODEL])
+        payload = json.loads(crypt(restored.path.read_bytes(),decrypt=True))
+        self.assertEqual(payload['version'],3)
+        self.assertEqual(json.dumps(payload).count('one-qwen-key'),1)
+        self.controller.apply_preferences(replace(self.controller.preferences,engine='qwen4_max')).result(5)
+        self.assertEqual(router.selected,'qwen4_max')
+        turn = self.send('你好。')
+        self.assertEqual(turn.backend,'qwen4_max')
+        self.assertEqual(self.controller.records()[-1]['backend'],'qwen4_max')
+        self.assertEqual(Preferences.load(self.controller.preferences_path).engine,'qwen4_max')
+        args,kwargs = self.requests.call_args
+        self.assertEqual(args[0],CHAT_COMPLETION_URL)
+        self.assertEqual(kwargs['headers']['Authorization'],'Bearer one-qwen-key')
+        self.assertEqual(kwargs['json']['model'],QWEN4_MAX)
+        self.assertEqual(kwargs['json']['max_completion_tokens'],512)
+        self.assertIs(kwargs['json']['enable_thinking'],False)
+
+    def test_failed_second_realtime_binding_leaves_both_old_profiles_intact(self):
+        before = self.controller.models.snapshot()
+        with patch('qwen_voice_clone.VoiceEnrollment.find_ready_ronova_voice',
+                   side_effect=[PLUS_MODEL+'-ronova-test',RuntimeError('模型权限不足')]):
+            self.assertIsNone(self.controller.configure_provider_key('qwen','failed-key').result(5))
+        self.assertEqual(self.controller.models.snapshot(),before)
+        self.assertFalse(self.controller.models.path.exists())
+
     def test_tts_next_uses_complete_text_reply_and_leaves_text_model_selected(self):
         self.select('deepseek')
         self.controller.models.reference = ROOT/RONOVA_REFERENCE
@@ -370,7 +474,8 @@ class ProviderUI(unittest.TestCase):
         self.env=patch('client_models.environment',return_value='ui-fixture-key'); self.env.start()
         self.directory=tempfile.TemporaryDirectory(); self.router,self.chat,self.voice=fake_router()
         self.controller=DesktopController(self.directory.name,router=self.router,call_factory=FakeCall)
-        self.window=ClientWindow(self.controller,ROOT); self.window.show(); self.app.processEvents()
+        desktop = self._testMethodName=='test_builtin_rows_use_real_model_names_and_central_masked_credentials'
+        self.window=ClientWindow(self.controller,ROOT,desktop=desktop); self.window.show(); self.app.processEvents()
     def tearDown(self):
         self.controller.close().result(5); self.window.close(); self.app.processEvents(); self.env.stop(); self.directory.cleanup()
     def seed(self,score):
@@ -399,26 +504,72 @@ class ProviderUI(unittest.TestCase):
                 self.assertLess(meter.bottom(),heart.top()); self.assertLessEqual(abs(center_x-heart.center().x()),1)
                 self.assertTrue(self.window.affinity_bar.isVisible()); self.assertEqual(self.window.oath_button.base_geometry,(700,665,68,64))
 
-    def test_builtin_rows_use_real_model_names_and_only_key_fields(self):
-        from PySide6.QtWidgets import QLineEdit
+    def test_builtin_rows_use_real_model_names_and_central_masked_credentials(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QLineEdit, QStyle, QStyleOptionButton
         pane=self.window.settings_pane
         rows={row.property('choice'):row for row in pane.model_rows}
-        self.assertEqual(set(rows),{'qwen','qwen_flash','deepseek','gpt','qwen_max'})
+        self.assertEqual(set(rows),{'qwen','qwen_flash','deepseek','gpt','qwen_max','qwen4_max'})
         self.assertFalse(any(row.title.font().bold() for row in rows.values()))
         for name in rows:
             self.assertEqual(rows[name].title.text(),self.controller.models.snapshot()[name].model)
-            self.assertEqual(set(pane.model_fields[name]),{'api_key'})
-            self.assertEqual(pane.model_fields[name]['api_key'].echoMode(),QLineEdit.EchoMode.Password)
+        for name in ('qwen','deepseek'):
+            self.assertEqual(pane.provider_key_fields[name].echoMode(),QLineEdit.EchoMode.Password)
+        account = pane.codex_login_button.parentWidget()
+        cards = pane.models_scroll.widget().layout()
+        for index,provider in enumerate(('qwen','deepseek'),1):
+            self.assertIs(cards.itemAt(index).widget(),pane.provider_rows[provider].parentWidget())
+            detail = pane.provider_details[provider]
+            self.assertTrue(detail.isAncestorOf(pane.provider_key_fields[provider]))
+            self.assertFalse(detail.expanded)
+        for engine in ('qwen','qwen_flash','gpt','qwen_max','qwen4_max'):
+            self.assertTrue(pane.provider_details['qwen'].isAncestorOf(rows[engine]))
+        self.assertTrue(pane.provider_details['deepseek'].isAncestorOf(rows['deepseek']))
         self.assertEqual(rows['gpt'].title.text(),'qwen3.8-flash')
         self.assertEqual(rows['qwen_max'].title.text(),MAX_MODEL)
+        self.assertEqual(rows['qwen4_max'].title.text(),QWEN4_MAX)
         self.assertEqual(rows['qwen_flash'].title.text(),FLASH_MODEL)
-        self.assertEqual(set(pane.model_fields),set(rows))
-        for engine in ('deepseek','gpt','qwen_max'):
+        self.assertEqual(set(pane.model_fields),{'qwen','gpt'})
+        self.assertTrue(all(fields['api_key'].isHidden() for fields in pane.model_fields.values()))
+        for engine in ('deepseek','gpt','qwen_max','qwen4_max'):
             self.assertGreaterEqual(pane.model_tts_combos[engine].findData(TTS_NEXT),0)
-            self.assertEqual(pane.tts_next_forms[engine].api_key.echoMode(),QLineEdit.EchoMode.Password)
             self.assertFalse(pane.tts_next_forms[engine].expanded)
-        self.assertIn(self.controller.models.snapshot()['qwen'].model,pane.engine.title.text())
-        self.assertTrue(pane.engine.title.text().startswith('大模型\n'))
+        self.assertEqual(pane.engine.toolTip(),self.controller.models.snapshot()['qwen'].model)
+        self.assertEqual(pane.engine.title.text(),'大模型')
+        self.window.settings(); QTest.qWait(450)
+        with patch.object(self.window.codex,'start'):
+            pane.choose_models()
+        QTest.qWait(400)
+        for provider in ('qwen','deepseek'):
+            field = pane.provider_key_fields[provider]
+            self.assertFalse(field.isVisible())
+            pane.provider_rows[provider].click(); QTest.qWait(480)
+            self.assertTrue(field.isVisible())
+            save = pane.provider_key_buttons[provider]
+            link = pane.provider_key_links[provider]
+            for button in (save,link):
+                self.assertGreater(button.y(),field.geometry().bottom())
+                option = QStyleOptionButton()
+                button.initStyleOption(option)
+                text_rect = button.style().subElementRect(QStyle.SubElement.SE_PushButtonContents,option,button)
+                self.assertGreaterEqual(text_rect.height(),button.fontMetrics().height())
+                self.assertGreaterEqual(text_rect.width(),button.fontMetrics().horizontalAdvance(button.text()))
+            self.assertEqual(link.x()+text_rect.right(),field.geometry().right())
+            if provider=='qwen':
+                parent = pane.provider_details['qwen']
+                height = parent.height()
+                rows['gpt'].click(); QTest.qWait(500)
+                self.assertGreater(parent.height(),height)
+                rows['gpt'].click(); QTest.qWait(350)
+                pane.provider_rows[provider].click(); QTest.qWait(340)
+                self.assertFalse(field.isVisible())
+        selected = self.controller.preferences.engine
+        pane.provider_key_fields['deepseek'].setText('ui-deepseek-key')
+        pane.provider_key_buttons['deepseek'].click()
+        self.assertTrue(pane.pending.result(5))
+        pane.refresh()
+        self.assertEqual(self.controller.models.config('deepseek').key(),'ui-deepseek-key')
+        self.assertEqual(self.controller.preferences.engine,selected)
 
     def test_render_home_call_and_model_choices(self):
         from PySide6.QtTest import QTest

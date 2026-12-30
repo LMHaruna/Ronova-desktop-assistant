@@ -93,7 +93,6 @@ def main():
                 if date is None: date=profile['oath_completed_at']
                 else: assert date==profile['oath_completed_at']
                 window.refresh(); QTest.qWait(300)
-                assert window.assets.stage=='bond'
                 assert window.grab().save(str(output/f'returned-{width}.png'))
                 cases.append({'window':[width,height],'dpr':window.devicePixelRatioF(),
                     'replay':bool(index),'home_clicks':1,'start_page':False,
@@ -109,7 +108,7 @@ def main():
         report={'scale':os.environ.get('QT_SCALE_FACTOR','1'),'cases':cases,'errors':errors,
             'passed':not errors and len(cases)==2,'cloud_calls':chat.calls,
             'voice_service_calls':len(voice.jobs),'physical_audio':False,'microphone_calls':0,
-            'database':'temporary fixtures only','final_bond_portrait_integrated':True}
+            'database':'temporary fixtures only'}
     (output/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     print(json.dumps(report,ensure_ascii=False)); return 0 if report['passed'] else 1
 

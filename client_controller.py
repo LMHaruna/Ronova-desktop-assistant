@@ -9,17 +9,17 @@ import json
 import math
 import uuid
 from client_oath import DURATION
-from chat_client import ChatClient, ChatError
+from chat_client import ChatClient, ChatConfig, ChatError
 from client_store import HistoryStore, Preferences
 from client_memory import MemoryStore, validate_memory, validate_close_name
 from client_lore import LoreStore
 from client_companion import CompanionWorker, SemanticAnalyzer
 from client_calls import IncomingCalls
 from client_ringtone import IncomingRingtone
-from client_models import ClientModels, ModelProfile, VOICE_SETTINGS_ENGINES
+from client_models import ClientModels, ModelProfile, VOICE_SETTINGS_ENGINES, uses_shared_qwen_key
 from local_voice import LocalVoice, validate_resources as validate_local_voice
 from pcm_player import PCMPlayer
-from qwen_realtime import FLASH_MODEL, QwenRealtime, REALTIME_ENGINES
+from qwen_realtime import MODEL as PLUS_MODEL, QwenRealtime, REALTIME_ENGINES
 from qwen_tts_next import TTS_NEXT, TTSNextVoice
 from qwen_voice_clone import VoiceEnrollment
 from realtime_voice import RealtimeVoice
@@ -40,6 +40,15 @@ class DesktopController:
         # saved credentials/history, but restore a visible model on startup.
         if self.preferences.engine=='openai': self.preferences=replace(self.preferences,engine='qwen')
         self.models = ClientModels(self.root)
+        # After a preference reset, reuse the workspace login when Qwen has no key.
+        # The server still validates the account before opening a chat thread.
+        self.codex_home = (self.models.path.parent/'Codex' if self.root.resolve()==ROOT
+                           else self.root/'data/codex')
+        if (router is None and not self.preferences_path.exists()
+                and not self.models.snapshot()['qwen'].api_key
+                and (self.codex_home/'auth.json').is_file()):
+            self.preferences = replace(self.preferences,engine='codex')
+        self.codex_bridge = None
         self.store = HistoryStore(self.root/'data/chat-history.sqlite3')
         self.memory = MemoryStore(self.root/'data/companion-memory.sqlite3')
         self.lore = LoreStore(self.root)
@@ -84,7 +93,11 @@ class DesktopController:
         self.synthesis_voice = synthesis_voice
         def local(engine='gpt'):
             tts = getattr(self.preferences,engine+'_tts_engine','indextts-2.5')
-            chat = ChatClient(config=self.models.config(engine))
+            if engine=='codex':
+                from client_codex_chat import CodexChat
+                chat = CodexChat(self.chat_config(engine))
+            else:
+                chat = ChatClient(config=self.chat_config(engine))
             chat.context_provider = self.context_provider(chat)
             return chat, synthesis_voice(tts)
         def realtime(engine='qwen'):
@@ -94,8 +107,10 @@ class DesktopController:
             return chat, RealtimeVoice(status=self.status,player_factory=player,config=config)
         self.router = router or BackendRouter(status=self.status,gpt_factory=local,
              qwen_factory=realtime,factories={'qwen_flash': lambda:realtime('qwen_flash'),
+                                             'codex': lambda:local('codex'),
                                              'openai': lambda:local('openai'), 'deepseek': lambda:local('deepseek'),
-                                             'qwen_max': lambda:local('qwen_max')})
+                                             'qwen_max': lambda:local('qwen_max'),
+                                             'qwen4_max': lambda:local('qwen4_max')})
         self.companion = CompanionWorker(self.memory,
             factory=analysis_factory or getattr(self.router,'analysis_factory',None) or
                 (lambda backend,config:SemanticAnalyzer(backend,config,lore=self.lore)),
@@ -119,6 +134,15 @@ class DesktopController:
         if self.models.warning: self.status(self.models.warning)
         elif self.lore.warning: self.status(self.lore.warning)
         self.prepare_local_voice()
+
+    def chat_config(self, engine):
+        if engine == 'codex':
+            from client_codex_chat import CodexConfig
+            return CodexConfig(self.preferences.codex_model,self.preferences.codex_effort,lambda:self.codex_bridge)
+        config = self.models.config(engine)
+        if isinstance(config, ChatConfig):
+            config = replace(config,reasoning_effort=getattr(self.preferences,engine+'_effort','none'))
+        return config
 
     def prepare_local_voice(self):
         """Schedule local-only warmup early; never wait for model readiness."""
@@ -276,7 +300,7 @@ class DesktopController:
                 self.current_event = dict(event)
                 profile=self.memory.profile()
                 self.turn_tickets[event['id']]={'ticket':{key:profile[key] for key in ('memory_epoch','relationship_epoch')},
-                                               'config':self.models.config(event['backend']),
+                                               'config':self.chat_config(event['backend']),
                                                'response_epoch':response_epoch}
                 if event['source']=='voice': self.voice_response_event = None
                 self.partial = ''
@@ -579,6 +603,12 @@ class DesktopController:
         if row['source']=='incoming': raise ValueError('来电开场已结束，请重新发起来电')
         return self.submit(row['user'], retry_id=row['id'])
 
+    def regenerate(self, record_id):
+        row = self.reply_record(record_id,('completed',),'该回复暂时无法重新生成')
+        if not row['user'] or row['source']=='incoming':
+            raise ValueError('这条回复没有可重新生成的用户消息')
+        return self.submit(row['user'])
+
     def replay(self, record_id=None):
         row = self.reply_record(record_id, ('completed',), '还没有可重播的回复')
         def operation():
@@ -618,13 +648,17 @@ class DesktopController:
                 self.autostart.set_enabled(self.preferences.start_on_login)
             raise
         self.preferences = preferences
+        for engine,(chat,_) in self.router.backends.items():
+            if engine in ('codex','gpt','qwen_max','qwen4_max','deepseek'):
+                chat.config = self.chat_config(engine)
 
     def apply_preferences(self, preferences):
         preferences = replace(preferences).validate()
         def operation():
             # Validate the new backend before changing a running call.
             changed = any(getattr(preferences,name) != getattr(self.preferences,name)
-                          for name in ('engine','call_mode','microphone','speaker'))
+                          for name in ('engine','call_mode','microphone','speaker','codex_model','codex_effort',
+                                       'gpt_effort','qwen_max_effort','qwen4_max_effort','deepseek_effort'))
             if changed: self.router.validate(preferences.engine)
             if changed or self.preferences.proactive_calls and not preferences.proactive_calls:
                 self.incoming_calls.invalidate()
@@ -664,29 +698,13 @@ class DesktopController:
             # Validate and encrypt before touching a running conversation.
             prior = self.models.snapshot()[engine]
             selected = profile
-            if engine=='qwen_flash':
-                self.models.config(engine, selected).endpoint()
-                if not selected.api_key: raise ChatError('请填写实时 Flash 的千问 API Key')
-                voice_id = prior.voice if prior.api_key == selected.api_key else ''
-                if not voice_id:
-                    self.status('正在为实时 Flash 创建若娜瓦复刻音色…')
-                    enrollment = VoiceEnrollment(selected.api_key)
-                    try:
-                        voice_id = enrollment.create_from_sample(self.models.reference, FLASH_MODEL)
-                    finally:
-                        enrollment.close()
-                selected = replace(selected, voice=voice_id)
+            if engine in REALTIME_ENGINES and uses_shared_qwen_key(engine, selected):
+                selected = self.prepare_ronova_voice(selected, prior, lookup=engine=='qwen' or bool(self.models.qwen_key))
             config = self.models.config(engine,selected)
             prepared = self.models.prepare(engine,selected)
             changed = prior!=selected or self.router.selected!=engine
             if changed:
-                self.incoming_calls.invalidate()
-                self.voice_response_event = None
-                self.incoming_calls.connection('ended')
-                self.companion.cancel_pending()
-                self.call.stop()
-                self.pipeline.cancel()
-                if not self.router.voice.wait_idle(3): raise RuntimeError('上一段声音还未停止，请稍后重试')
+                self.stop_for_model_config()
             self.models.commit(prepared)
             if engine in self.router.backends:
                 chat,voice = self.router.backends[engine]
@@ -702,6 +720,88 @@ class DesktopController:
             self.pipeline.voice_enabled = preferences.autoplay or self.call_requested
             self.prepare_local_voice()
             self.status('模型配置已保存，后续对话使用此 API Key')
+            return True
+        return self.action(operation)
+
+    def prepare_ronova_voice(self, selected, prior, *, lookup=True, verify=False):
+        label = 'Plus' if selected.model==PLUS_MODEL else 'Flash'
+        if not selected.api_key:
+            raise ChatError(f'请填写实时 {label} 的千问 API Key')
+        same_binding = (prior.api_key,prior.model,prior.url)==(selected.api_key,selected.model,selected.url)
+        voice_id = prior.voice if same_binding else ''
+        if same_binding and selected.model==PLUS_MODEL and not voice_id:
+            legacy = self.models.realtime.voice
+            if legacy.startswith(PLUS_MODEL+'-'):
+                voice_id = legacy
+        if verify or not voice_id:
+            self.status(f'正在为实时 {label} 准备若娜瓦复刻音色…')
+            enrollment = VoiceEnrollment(selected.api_key)
+            try:
+                if verify:
+                    voice_id = enrollment.find_ready_ronova_voice(selected.model, preferred=prior.voice or voice_id)
+                elif lookup:
+                    voice_id = enrollment.find_ready_ronova_voice(selected.model)
+                if not voice_id:
+                    voice_id = enrollment.create_from_sample(self.models.reference, selected.model)
+            finally:
+                enrollment.close()
+        return replace(selected,voice=voice_id)
+
+    def stop_for_model_config(self):
+        self.incoming_calls.invalidate()
+        self.voice_response_event = None
+        self.incoming_calls.connection('ended')
+        self.companion.cancel_pending()
+        self.call.stop()
+        self.pipeline.cancel()
+        if not self.router.voice.wait_idle(3):
+            raise RuntimeError('上一段声音还未停止，请稍后重试')
+
+    def configure_provider_key(self, provider, api_key):
+        if provider not in ('qwen', 'deepseek'):
+            raise ValueError('模型提供商无效')
+        key = api_key.strip()
+        if not key:
+            raise ChatError('请填写 API Key')
+        def operation():
+            prior = self.models.snapshot()
+            qwen_key = self.models.qwen_key
+            if provider=='qwen':
+                changes = {engine:replace(profile, api_key=key).validate() for engine,profile in prior.items()
+                           if uses_shared_qwen_key(engine,profile)}
+                for engine in REALTIME_ENGINES:
+                    if engine in changes:
+                        changes[engine] = self.prepare_ronova_voice(changes[engine], prior[engine], verify=key!=qwen_key)
+                qwen_key = key
+            else:
+                changes = {'deepseek': replace(prior['deepseek'],api_key=key)}
+                qwen_key, _ = self.models.qwen_credentials()
+            prepared = self.models.prepare_profiles(changes,qwen_key)
+            configs = {engine:self.models.config(engine,profile) for engine,profile in changes.items()
+                       if profile!=prior[engine]}
+            selected = self.router.selected
+            active_changed = selected in configs or (TTS_NEXT in configs and self.tts_next_voice is not None
+                and self.router.voice.snapshot() is self.tts_next_voice)
+            if active_changed:
+                self.stop_for_model_config()
+            self.models.commit(prepared)
+            if TTS_NEXT in configs and self.tts_next_voice is not None:
+                self.tts_next_voice.config = configs[TTS_NEXT]
+                self.tts_next_voice.ready.clear()
+            for engine,config in configs.items():
+                if engine in self.router.backends:
+                    chat,voice = self.router.backends[engine]
+                    if isinstance(config, ChatConfig):
+                        config = replace(config,reasoning_effort=getattr(self.preferences,engine+'_effort','none'))
+                    chat.config = config
+                    if engine in REALTIME_ENGINES:
+                        voice.config = config
+            if active_changed:
+                self.call_requested = self.muted = False
+                self.pipeline.last_reply = None
+                self.pipeline.voice_enabled = self.preferences.autoplay
+                self.prepare_local_voice()
+            self.status('千问 API Key 已保存' if provider=='qwen' else 'DeepSeek API Key 已保存')
             return True
         return self.action(operation)
 
@@ -743,7 +843,7 @@ class DesktopController:
             snapshot=self.memory.snapshot()
             expected=[(row['id'],row['updated']) for row in snapshot['memories']]
             cancel=threading.Event()
-            analyzer=self.companion.factory(self.router.selected,self.models.config(self.router.selected))
+            analyzer=self.companion.factory(self.router.selected,self.chat_config(self.router.selected))
             with self.lock:
                 if self.closing:
                     analyzer.close()

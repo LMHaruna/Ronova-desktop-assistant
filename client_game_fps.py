@@ -3,7 +3,7 @@ from collections import deque
 import csv
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
@@ -19,6 +19,7 @@ import psutil
 
 ROOT = Path(__file__).resolve().parent
 PRESENTMON = ROOT/'runtime/presentmon/PresentMon-2.5.1-x64.exe'
+FPS_LOG = ROOT/'data/game-fps.log'
 PRESENTMON_SHA256 = '9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191'
 EXCLUDED_EXECUTABLES = {'steam.exe','steamwebhelper.exe','gameoverlayui.exe',
                         'epicgameslauncher.exe','galaxyclient.exe','galaxyclientservice.exe',
@@ -84,15 +85,30 @@ def registered_games():
 
 def is_game_path(path, executables, folders):
     path=normalized(path)
-    if os.path.basename(path).lower() in EXCLUDED_EXECUTABLES: return False
+    exe=Path(path)
+    name=exe.name.lower()
+    if name in EXCLUDED_EXECUTABLES or not name.endswith('.exe'): return False
+    if name in {'ff7remake.exe','ff7remake_.exe','ff7rebirth.exe','ff7rebirth_.exe'}:
+        return True
+    if name.startswith(('crashreport','unrealcef','unrealeditor','unitycrashhandler')): return False
     steam_marker=os.sep+'steamapps'+os.sep+'common'+os.sep
-    return steam_marker in path or path in executables or any(within(path,folder) for folder in folders)
+    if steam_marker in path or path in executables or any(within(path,folder) for folder in folders):
+        return True
+    # Standalone Unreal games may register only a launcher. The actual rendering
+    # process lives in <project>/Binaries/Win64 and owns the visible window.
+    if exe.parent.name in ('win64','win32') and exe.parent.parent.name=='binaries':
+        return (name.endswith('-shipping.exe') or
+                (exe.parents[2].name!='engine' and (exe.parents[2]/'Content/Paks').is_dir()))
+    if any(part in ('game','games','游戏','xboxgames') for part in exe.parts):
+        return (exe.parent/(exe.stem+'_Data')/'globalgamemanagers').is_file()
+    return False
 
 
 @dataclass(frozen=True)
 class GameProcess:
     pid: int
     started: float
+    bounds: tuple | None = field(default=None,compare=False)
 
 
 def visible_game(executables, folders):
@@ -123,7 +139,8 @@ def visible_game(executables, folders):
             try:
                 process=psutil.Process(pid.value)
                 if is_game_path(process.exe(),executables,folders):
-                    found.append(GameProcess(pid.value,process.create_time()))
+                    found.append(GameProcess(pid.value,process.create_time(),
+                                             (rect.left,rect.top,rect.right,rect.bottom)))
                     return False
             except (psutil.Error,OSError):
                 pass
@@ -178,35 +195,84 @@ class GameFpsCapture:
     def __init__(self, game):
         self.game=game; self.samples=FrameSamples(game.pid); self.process=None
         self.stopped=threading.Event(); self.session='Ronova-'+uuid.uuid4().hex
+        self.process_lock = threading.Lock()
         threading.Thread(target=self.capture,name='game-fps',daemon=True).start()
 
     def capture(self):
-        if not valid_presentmon() or self.stopped.is_set(): return
+        if not valid_presentmon():
+            self.log_message('采集组件缺失或校验失败')
+            return
         command=[str(PRESENTMON),'--process_id',str(self.game.pid),'--output_stdout','--no_console_stats',
-                 '--v1_metrics','--no_track_gpu','--no_track_input','--exclude_dropped',
-                 '--timed','7','--terminate_after_timed','--terminate_on_proc_exit','--session_name',self.session]
+                 '--set_circular_buffer_size','4096','--v1_metrics','--no_track_gpu','--no_track_input','--exclude_dropped',
+                 '--terminate_on_proc_exit','--stop_existing_session','--session_name',self.session]
+        while not self.stopped.is_set():
+            self.read_session(command)
+            if self.stopped.wait(5):
+                return
+
+    def read_session(self, command):
+        process = None
+        diagnostics = None
         try:
-            self.process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                text=True,encoding='utf-8-sig',errors='replace',bufsize=1,creationflags=subprocess.CREATE_NO_WINDOW)
-            if self.stopped.is_set(): self.stop_session()
-            for row in csv.DictReader(self.process.stdout):
-                if not self.stopped.is_set(): self.samples.accept(row)
-            self.process.wait(timeout=2)
-        except (OSError,ValueError,subprocess.TimeoutExpired):
-            if self.process and self.process.poll() is None: self.process.kill()
+            FPS_LOG.parent.mkdir(parents=True,exist_ok=True)
+            mode = 'w' if FPS_LOG.exists() and FPS_LOG.stat().st_size>128*1024 else 'a'
+            diagnostics = FPS_LOG.open(mode,encoding='utf-8')
+            diagnostics.write(f'\n{time.strftime("%Y-%m-%d %H:%M:%S")} 启动帧率采集 PID={self.game.pid}\n')
+            diagnostics.flush()
+            with self.process_lock:
+                if self.stopped.is_set():
+                    return
+                process = self.process = subprocess.Popen(
+                    command, stdout=subprocess.PIPE, stderr=diagnostics,
+                    text=True, encoding='utf-8-sig', errors='replace', bufsize=1,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            with process.stdout as output:
+                for row in csv.DictReader(line.replace('\x00','').lstrip('\ufeff�') for line in output if line.strip('\x00\r\n ')):
+                    if self.stopped.is_set():
+                        break
+                    self.samples.accept(row)
+            code = process.wait(timeout=2)
+            if not self.stopped.is_set():
+                self.log_message(f'采集进程退出，返回码={code}')
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            self.log_message(f'采集失败：{error}')
+            if process and not self.stopped.is_set():
+                self.stop_session(process)
+        finally:
+            if diagnostics:
+                diagnostics.close()
+            with self.process_lock:
+                self.process = None
+
+    def log_message(self, message):
+        try:
+            FPS_LOG.parent.mkdir(parents=True,exist_ok=True)
+            with FPS_LOG.open('a',encoding='utf-8') as output:
+                output.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {message}\n')
+        except OSError:
+            pass
 
     def fps(self):
         return None if self.stopped.is_set() else self.samples.fps()
 
     def stop(self):
-        self.stopped.set()
-        if self.process and self.process.poll() is None:
-            threading.Thread(target=self.stop_session,name='game-fps-stop',daemon=True).start()
+        with self.process_lock:
+            if self.stopped.is_set():
+                return
+            self.stopped.set()
+            process = self.process
+        if process and process.poll() is None:
+            threading.Thread(target=self.stop_session, args=(process,),
+                             name='game-fps-stop', daemon=False).start()
 
-    def stop_session(self):
+    def stop_session(self, process):
         try:
             subprocess.run([str(PRESENTMON),'--terminate_existing_session','--session_name',self.session],
                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                            creationflags=subprocess.CREATE_NO_WINDOW,timeout=4)
         except (OSError,subprocess.TimeoutExpired):
             pass
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()

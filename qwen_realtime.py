@@ -14,7 +14,8 @@ from role_prompt import SYSTEM_PROMPT
 
 MODEL = "qwen-audio-3.1-realtime-plus"
 FLASH_MODEL = 'qwen-audio-3.1-realtime-flash'
-FLASH_URL = 'wss://maas.qianwenaiapi.com/api-ws/v1/realtime'
+REALTIME_URL = 'wss://maas.qianwenaiapi.com/api-ws/v1/realtime'
+FLASH_URL = REALTIME_URL
 REALTIME_ENGINES = ('qwen', 'qwen_flash')
 ROOT = Path(__file__).resolve().parent
 VOICE_INSTRUCTIONS = ('语音表达保持从容、冷静、克制，带一点高傲和距离感。'
@@ -52,7 +53,7 @@ class RealtimeConfig:
     def load(cls):
         config = ROOT / 'config/realtime-voice.json'
         saved = json.loads(config.read_text(encoding='utf-8-sig')) if config.exists() else {}
-        return cls(environment('QWEN_REALTIME_URL') or saved.get('url', ''),
+        return cls(environment('QWEN_REALTIME_URL') or saved.get('url', REALTIME_URL),
                    environment('QWEN_REALTIME_VOICE') or saved.get('voice', 'longanqian'),
                    saved.get('key_environment', 'DASHSCOPE_API_KEY'),
                    saved.get('voice_target_model', ''),
@@ -95,7 +96,7 @@ class RealtimeConfig:
         if not key or len(key)>4096 or any(c.isspace() for c in key):
             raise ChatError('请在大模型设置中填写千问 API Key，或配置 DASHSCOPE_API_KEY')
         if self.model == FLASH_MODEL and not self.voice.startswith(FLASH_MODEL + '-'):
-            raise ChatError('请在大模型设置中保存实时 Flash 的 API Key，以创建若娜瓦音色')
+            raise ChatError('请在大模型设置的 Qwen 分组保存 API Key，以准备实时 Flash 的若娜瓦音色')
 
 
 def connect(config):

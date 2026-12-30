@@ -191,6 +191,27 @@ class VoiceEnrollment:
                   'target_model': target_model, 'prefix': 'ronova', 'audio': reference_data(reference)}})
         return valid_voice_id(self._json(response, 'output', '音色创建').get('voice_id'), target_model)
 
+    def find_ready_ronova_voice(self, target_model, *, preferred=''):
+        page = 0
+        fallback = ''
+        while True:
+            response = self._request('POST', API_BASE + '/services/audio/tts/customization', '查询若娜瓦音色',
+                json={'model': ENROLLMENT_MODEL, 'input': {'action': 'list_voice',
+                      'prefix': 'ronova', 'page_index': page, 'page_size': 50}})
+            voices = self._json(response, 'output', '音色列表').get('voice_list')
+            if not isinstance(voices,list):
+                raise EnrollmentError('服务端音色列表格式无效')
+            ready = [entry for entry in voices if isinstance(entry,dict)
+                     and entry.get('target_model') == target_model and entry.get('status') == 'OK']
+            if preferred and any(entry.get('voice_id')==preferred for entry in ready):
+                return valid_voice_id(preferred,target_model)
+            if ready and not fallback:
+                latest = max(ready,key=lambda entry: str(entry.get('gmt_create') or ''))
+                fallback = valid_voice_id(latest.get('voice_id'),target_model)
+            if len(voices)<50 or fallback and not preferred:
+                return fallback
+            page += 1
+
     def query(self, voice):
         valid_voice_id(voice)
         response = self._request('POST', API_BASE + '/services/audio/tts/customization',

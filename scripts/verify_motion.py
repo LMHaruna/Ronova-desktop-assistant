@@ -32,6 +32,8 @@ def main():
         assert predicate(),'interaction timed out'
     with tempfile.TemporaryDirectory() as temporary, \
             patch('requests.sessions.Session.request',side_effect=AssertionError('live network forbidden')), \
+            patch('qwen_voice_clone.VoiceEnrollment.find_ready_ronova_voice',
+                  side_effect=lambda model,preferred='':model+'-ronova-test'), \
             patch('voice_input.LiveMicrophone.start',side_effect=AssertionError('live microphone forbidden')), \
             patch('client_models.environment',return_value='motion-fixture-key'), \
             patch('client_panels.input_devices',return_value=[{'id':7,'name':'测试麦克风'}]), \
@@ -73,6 +75,8 @@ def main():
             row.release_feedback(); QTest.qWait(280)
             checks.append('short clicks complete the press and release; rapid re-presses keep their current position')
 
+            settings.toggle_provider('qwen')
+            wait(settings.provider_key_fields['qwen'].isVisible)
             settings.select_model('qwen'); QTest.qWait(50)
             detail=settings.model_details['qwen']; progress=detail.get_reveal()
             assert 0<progress<1
@@ -125,14 +129,18 @@ def main():
                 window.resize(width,height); QTest.qWait(100)
                 for mode in ('collapsed','qwen','gpt'):
                     if mode=='collapsed': settings.choose_models()
-                    else: settings.select_model(mode)
+                    else:
+                        if not settings.provider_details['qwen'].expanded:
+                            settings.toggle_provider('qwen')
+                            wait(settings.provider_key_fields['qwen'].isVisible)
+                        settings.select_model(mode)
                     QTest.qWait(430)
                     for engine,form in settings.model_details.items():
                         if engine==mode:
                             assert form.isVisible() and form.get_reveal()==1
-                            for edit in settings.model_fields[engine].values():
-                                assert edit.isVisible() and form.form.rect().contains(edit.geometry())
-                            assert form.form.rect().contains(settings.model_save_buttons[engine].geometry())
+                            for edit in settings.model_fields.get(engine,{}).values():
+                                if edit.isVisible():
+                                    assert form.form.rect().contains(edit.geometry())
                         else: assert not form.isVisible() and form.height()==0
                     mask=window.overlay.corner_mask
                     assert mask.pixelColor(0,0).alpha()==0

@@ -57,7 +57,8 @@ def main():
             status('Prerecorded new speech cancelled the previous local reply')
     try:
         for name in ('asr-near-end', 'asr-far-end-echo'):
-            path = ROOT / f'voice-reference/prepared/{name}.wav'
+            from verify_echo_control import recording_path
+            path = recording_path(name)
             original_hash = hashlib.sha256(path.read_bytes()).hexdigest()
             pcm, rate = sf.read(path, dtype='float32', always_2d=True)
             mono = pcm.mean(axis=1)

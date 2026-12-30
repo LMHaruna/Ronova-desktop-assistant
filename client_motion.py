@@ -1,11 +1,82 @@
 """Small, local press feedback and playback-driven avatar motion."""
 import math
 import time
-from PySide6.QtCore import Property, QPropertyAnimation, QEasingCurve, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QVariantAnimation, Property, QPropertyAnimation, QEasingCurve, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QPushButton, QApplication, QLabel, QGraphicsOpacityEffect
 from client_fonts import scaled_size
 from client_theme import COLORS
+
+
+def animations_enabled():
+    app = QApplication.instance()
+    return app is None or app.property('ronovaAnimations') is not False
+
+
+def apply_motion(animation, enabled):
+    if animation.duration() > 0:
+        animation.setProperty('_ronova_motion_ms',animation.duration())
+    duration = animation.property('_ronova_motion_ms')
+    if duration is not None:
+        animation.setDuration(int(duration) if enabled else 0)
+
+
+def start_motion(animation):
+    apply_motion(animation,animations_enabled())
+    animation.start()
+
+
+def set_motion_enabled(enabled):
+    app = QApplication.instance()
+    if app is None:
+        return
+    if app.property('ronovaAnimations') == enabled:
+        return
+    app.setProperty('ronovaAnimations',enabled)
+    for window in app.topLevelWidgets():
+        for animation in window.findChildren(QVariantAnimation):
+            apply_motion(animation,enabled)
+
+
+class ThemeVeil(QLabel):
+    """Fade the previous theme over the new widgets without blocking input."""
+    def __init__(self, window, picture):
+        super().__init__(window)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setStyleSheet("background:transparent;")
+        self._ronova_fixed_theme=True
+        self.setPixmap(picture)
+        self.setGeometry(window.rect())
+        self.opacity=QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(self.opacity)
+        self.animation=QPropertyAnimation(self.opacity,b'opacity',self,duration=220,startValue=1.,endValue=0.)
+        self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.animation.finished.connect(self.finish)
+        window.installEventFilter(self)
+        self.show(); self.raise_()
+        start_motion(self.animation)
+
+    def finish(self):
+        self.animation.stop(); self.hide(); self.deleteLater()
+
+    def eventFilter(self,watched,event):
+        if event.type() in (QEvent.Type.Resize,QEvent.Type.Hide): self.finish()
+        return False
+
+
+def pixel_aligned_point(painter, point):
+    transform = painter.deviceTransform()
+    inverse, valid = transform.inverted()
+    if not valid:
+        return point
+    physical = transform.map(point)
+    return inverse.map(QPointF(round(physical.x()),round(physical.y())))
+
+
+def pixel_aligned_rect(painter, rect):
+    return QRectF(pixel_aligned_point(painter,rect.topLeft()),
+                  pixel_aligned_point(painter,rect.bottomRight()))
 
 
 class MotionButton(QPushButton):
@@ -47,10 +118,16 @@ class MotionButton(QPushButton):
         self.feedback_animation.setDuration(duration)
         self.feedback_animation.setStartValue(self._feedback)
         self.feedback_animation.setEndValue(value)
-        self.feedback_animation.start()
+        start_motion(self.feedback_animation)
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        if self.hasFocus() and self.feedback_shape != 'none':
+            ring = QPainter(self)
+            ring.setRenderHint(QPainter.RenderHint.Antialiasing)
+            ring.setPen(QPen(QColor(COLORS['focus']),1.5))
+            ring.drawRoundedRect(QRectF(self.rect()).adjusted(1,1,-1,-1),9,9)
+            ring.end()
         if self._feedback <= .001 or self.feedback_shape=='none' or self.objectName()=='navButton': return
         painter = QPainter(self); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         color = QColor(COLORS['surface' if self.feedback_shape=='circle' else 'gray'])
@@ -88,6 +165,7 @@ class HeartButton(MotionButton):
     def paintEvent(self, event):
         painter=QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         center=QRectF(self.rect()).center()
         painter.translate(center)
         painter.scale(1-.08*self._feedback,1-.08*self._feedback)

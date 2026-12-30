@@ -1,12 +1,6 @@
 {
   "references": [
     {
-      "id": "B",
-      "path": "voice-reference\\prepared\\asr-far-end-echo.wav",
-      "seconds": 8.46,
-      "text": "喂，你在听我说话吗？哼，不讨喜的家伙。"
-    },
-    {
       "id": "A",
       "path": "voice-reference/prepared/asr-near-end.wav",
       "seconds": 7.14,

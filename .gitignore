@@ -9,20 +9,34 @@
 /data/
 /Extensions/
 /config/client-preferences.json
+/config/gpu-fan-curve.json
 /config/client-models.bin*
 /config/realtime-voice.json
 /config/qwen-voice-enrollment.json
 *.sqlite3
 *.sqlite3-*
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.jsonl
+auth.json
+auth.json.*
+*.lnk
+/Ronova UI 2.0 改版执行清单.md
+/GITHUB_RELEASE_CHECKLIST.md
 
 # Original materials and audition/verification output.
 /image-reference/
 /image-inference/
+/design/character-final/qwen-image-3.0/
 /推进计划.md
 /工作交接-*.md
 /voice-audition/
 /verification/
 /voice-reference/*.wav
+/voice-reference/test-fixtures/
+/voice-reference/prepared/asr-far-end-echo.wav
 /voice-reference/audio-inventory*
 /voice-reference/prepared/transcripts.json
 # Live2D editor project is an oversized working file; the exported model is tracked.

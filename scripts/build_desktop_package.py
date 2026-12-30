@@ -17,21 +17,19 @@ ROOT = Path(__file__).resolve().parents[1]
 BUNDLED_PYTHON = 'runtime/python/cpython-3.11.17-windows-x86_64-none'
 PYTHON_VENV_MODULE = ROOT / BUNDLED_PYTHON / 'Lib/venv'
 PACKAGE_PATHS = (
-    'README.md', 'THIRD_PARTY_NOTICES.md', 'VERSION', 'docs/screenshots',
-    'config/character-knowledge.json', 'config/client-models.json',
+    'README.md', 'RELEASE_NOTES.md', 'THIRD_PARTY_NOTICES.md', 'VERSION', 'docs/screenshots',
+    'config/game-overlay.json', 'config/character-knowledge.json', 'config/client-models.json',
     'config/index-voice.json', 'config/realtime-voice.example.json', 'config/voice-selection.json',
     'knowledge', 'licenses',
     'design/tokens.json', 'design/client-assets', 'design/client-audio', 'design/oath-video',
     'design/character-final/avatar-ronova-chibi.png',
     'design/character-final/avatar-ronova-chibi-working.png',
     'design/character-final/ronova-call.png',
-    'design/character-final/relationship-portraits.json',
-    'design/character-final/qwen-image-3.0/cleaned',
     'design/desktop-assistant-icons',
     'voice-reference/prepared/references.json', 'voice-reference/prepared/asr-near-end.wav',
-    'voice-reference/prepared/asr-far-end-echo.wav', 'voice-reference/prepared/indextts-fallback.wav',
+    'voice-reference/prepared/indextts-fallback.wav',
     'voice-reference/prepared/qwen-voice-reference.wav',
-    'runtime/echo-tools', 'runtime/indextts-2.5',
+    'runtime/codex', 'runtime/echo-tools', 'runtime/indextts-2.5',
     'runtime/models', 'runtime/prerequisites', 'runtime/presentmon', 'runtime/wheelhouse', 'runtime/wheelhouse-cuda',
     BUNDLED_PYTHON,
 )
@@ -40,6 +38,7 @@ EXCLUDED_DIRS = {'.git', '.venv', 'venv', '__pycache__', 'node_modules', '.pytes
 EXCLUDED_SUFFIXES = {'.pyc', '.pyo', '.tmp', '.part', '.download-part', '.log',
                      '.pem', '.p12', '.pfx', '.sqlite3'}
 EXCLUDED_PATHS = {
+    ROOT / 'runtime/models/bge-small-zh-v1.5/model.safetensors',
     ROOT / 'runtime/indextts-2.5/environment-lock.txt',
     ROOT / 'runtime/indextts-2.5/extras/import-manifest.json',
 }
@@ -52,6 +51,7 @@ def is_link(path):
 
 def package_files():
     paths = set(ROOT.glob('*.py')) | set(ROOT.glob('*.cmd'))
+    paths.add(ROOT / 'scripts/render-pdf-preview.ps1')
     for pattern in ('*.py', '*.cmd', '*requirements*.txt'):
         paths.update((ROOT / 'scripts').glob(pattern))
     selection = json.loads((ROOT / 'config/voice-selection.json').read_text(encoding='utf-8'))
@@ -76,7 +76,8 @@ def package_files():
             paths.update(folder / name for name in files if (folder / name).suffix not in EXCLUDED_SUFFIXES
                          and folder / name not in EXCLUDED_PATHS
                          and name != 'direct_url.json'
-                         and not name.startswith(('.env', '.git-credentials')))
+                         and not name.casefold().startswith(('.env', '.git-credentials', 'auth.json', 'client-models.bin'))
+                         and not re.search(r'\.(?:sqlite3?|db)(?:-.*)?$|\.jsonl$', name, re.IGNORECASE))
     return sorted(paths)
 
 
@@ -89,6 +90,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination', type=Path, help='A new directory for the release files.')
     args = parser.parse_args()
+    if not (ROOT/'runtime/codex/codex.exe').is_file():
+        raise ValueError('缺少随包 Codex 登录组件：runtime/codex/codex.exe')
     presentmon=ROOT/'runtime/presentmon/PresentMon-2.5.1-x64.exe'
     if not presentmon.is_file() or sha256(presentmon)!='9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191':
         raise ValueError('缺少或损坏的 PresentMon；请先运行 scripts\\run-python.cmd scripts\\download_presentmon.py')

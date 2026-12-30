@@ -26,7 +26,7 @@ class TTSNextConfig:
 
     def validate(self):
         if not self.api_key or any(c.isspace() for c in self.api_key):
-            raise ChatError('请填写 TTS Next 的 API Key')
+            raise ChatError('请在大模型设置的 Qwen 分组填写 API Key')
 
 
 def check_response(response, stage):

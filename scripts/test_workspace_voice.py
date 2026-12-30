@@ -381,7 +381,10 @@ class WorkspaceVoicePaneTests(unittest.TestCase):
         pane.active_chat.turns.append(turn)
         pane.render_history()
         row = pane.history.rows[turn]
-        self.assertTrue(row.answer.isVisible())
+        self.assertFalse(row.answer.isVisible())
+        self.assertTrue(row.task_details.isVisible())
+        row.task_details.button.click()
+        self.assertIn('处理中',row.task_details.detail.toPlainText())
         self.assertFalse(row.speaker.isVisible())
         turn.state = 'done'
         pane.render_history()

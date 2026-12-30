@@ -21,3 +21,8 @@
 > 该衍生品对原模型所作的任何改动与原模型原始权利人无关，原始权利人对该衍生品不背书、不担保、不承担责任。
 
 分发包含这些组件的源码包或运行包时，应一并保留本文件及对应许可文件。
+
+## BGE 小型中文语义模型
+
+桌面整理使用北京智源人工智能研究院（BAAI）的 [bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5)，按 MIT 许可发布。随包提供转换为 ONNX 格式的编码器、分词器及原模型说明，位于 `runtime/models/bge-small-zh-v1.5/`。
+- Codex 账号登录与工作区运行组件：OpenAI Codex，Apache-2.0；随包声明见 [LICENSE](runtime/codex/LICENSE) 与 [NOTICE](runtime/codex/NOTICE)。组件源自 OpenAI 官方 Codex 桌面发行包，仅携带程序文件，不包含用户账号或配置。

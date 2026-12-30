@@ -8,8 +8,10 @@ from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication
 from PySide6.QtWidgets import QApplication, QWidget
 
 
-UI_FONT_SIZE = 14
-CODE_FONT_SIZE = 13
+from client_theme import TYPE
+
+UI_FONT_SIZE = TYPE['labelSize']
+CODE_FONT_SIZE = TYPE['codeSize']
 
 WINDOWS_FONTS = {
     'Segoe UI': ('segoeui.ttf', 'seguisb.ttf', 'segoeuib.ttf', 'segoeuii.ttf', 'segoeuiz.ttf'),
@@ -99,6 +101,19 @@ def scaled_size(size):
     return max(1, round(size * (manager.scale if manager else 100) / 100))
 
 
+def desktop_qt_arguments(program):
+    # Scope the font backend to this application. Test and custom QPA overrides still work.
+    args = [program]
+    if os.name=='nt' and not os.environ.get('QT_QPA_PLATFORM'):
+        args.extend(('-platform','windows:fontengine=freetype'))
+    return args
+
+
+def use_grayscale_antialiasing(font):
+    font.setStyleStrategy(font.styleStrategy() | QFont.StyleStrategy.PreferAntialias
+                          | QFont.StyleStrategy.NoSubpixelAntialias)
+
+
 def load_fonts(scale=None):
     app = QGuiApplication.instance()
     if os.name == 'nt':
@@ -119,6 +134,7 @@ def load_fonts(scale=None):
     font.setStyleName('')
     font.setWeight(QFont.Weight.Normal)
     font.setPixelSize(UI_FONT_SIZE)
+    use_grayscale_antialiasing(font)
     manager = typography()
     manager.base_font = QFont(font)
     manager.set_scale(manager.scale if scale is None else scale)
@@ -137,4 +153,5 @@ def code_font():
         font.setFamilies(['Consolas', 'Microsoft YaHei UI'])
     font.setStyleName('')
     font.setPixelSize(scaled_size(CODE_FONT_SIZE))
+    use_grayscale_antialiasing(font)
     return font

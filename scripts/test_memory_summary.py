@@ -101,7 +101,7 @@ class SummaryUI(unittest.TestCase):
     setUp=fixtures.ProviderUI.setUp
     tearDown=fixtures.ProviderUI.tearDown
 
-    def test_home_displays_one_continuous_memory_without_record_rows(self):
+    def test_home_preserves_continuous_summary_above_editable_memory_cards(self):
         store=self.controller.memory
         store.save('我喜欢茶'); store.save('我喜欢安静')
         snapshot=store.snapshot()
@@ -109,10 +109,11 @@ class SummaryUI(unittest.TestCase):
         self.assertTrue(store.save_summary('用户喜欢喝茶，也喜欢安静。',snapshot['memory_epoch'],expected))
         pane=self.window.settings_pane.memory_page
         pane.refresh(force=True)
-        self.assertEqual(pane.list_layout.count(),1)
+        self.assertEqual(pane.list_layout.count(),3)
         card=pane.list_layout.itemAt(0).widget()
         self.assertFalse(card.findChildren(SettingsRow))
-        self.assertEqual([label.text() for label in card.findChildren(QLabel)],['用户喜欢喝茶，也喜欢安静。'])
+        self.assertEqual([label.text() for label in card.findChildren(QLabel)],['记忆摘要','用户喜欢喝茶，也喜欢安静。'])
+        self.assertEqual({card.record_id for card in pane.memory_cards},{row['id'] for row in snapshot['memories']})
         pane.manage_records()
         self.assertTrue(pane.manage_button.isEnabled())
         self.assertEqual(pane.record_position.text(),'1 / 2')

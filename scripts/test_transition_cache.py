@@ -16,14 +16,14 @@ class TransitionCacheTests(ProviderUI):
                 window.set_screen('call'); self.assertIs(window.scene_cache(),call)
             self.assertEqual(paint.call_count,2); self.assertEqual(len(window._scene_variants),2)
 
-    def test_resize_and_portrait_changes_release_old_variants(self):
+    def test_resize_releases_old_variants_and_affinity_reuses_them(self):
         window=self.window; window.set_screen('home'); old=window.scene_cache()
         window.set_screen('call'); window.scene_cache()
         window.resize(960,602); self.app.processEvents(); resized=window.scene_cache()
         self.assertIsNot(resized,old); self.assertEqual(resized.width(),round(960*window.devicePixelRatioF()))
         self.assertLessEqual(len(window._scene_variants),2)
         self.seed(100); changed=window.scene_cache()
-        self.assertIsNot(changed,resized); self.assertLessEqual(len(window._scene_variants),2)
+        self.assertIs(changed,resized); self.assertLessEqual(len(window._scene_variants),2)
 
     def test_cached_pixels_match_independent_rendering(self):
         from PySide6.QtGui import QColor,QPainter,QPixmap

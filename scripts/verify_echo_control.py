@@ -27,13 +27,22 @@ from voice_input import ChineseRecognizer, InputSession, TurnDetector, InputConf
 
 
 def load(name):
-    path = ROOT / f'voice-reference/prepared/{name}.wav'
+    path = recording_path(name)
     with wave.open(str(path), 'rb') as wav:
         rate = wav.getframerate()
         samples = np.frombuffer(wav.readframes(wav.getnframes()), '<i2').astype(np.float64)
     import math
     divisor = math.gcd(rate, 16000)
     return resample_poly(samples, 16000 // divisor, rate // divisor), path
+
+
+def recording_path(name):
+    if name == 'asr-far-end-echo':
+        path = ROOT / 'voice-reference/test-fixtures/asr-far-end-echo.wav'
+        if not path.is_file():
+            raise FileNotFoundError('本地回声测试样本缺失，请将录音放在 voice-reference/test-fixtures/asr-far-end-echo.wav')
+        return path
+    return ROOT / f'voice-reference/prepared/{name}.wav'
 
 
 def pcm(samples):
@@ -159,7 +168,7 @@ def acoustic(device):
         player.poll_reference()
         return reference.read(captured)
     processor = SpeakerInput(ref, playing.is_set, print)
-    path = ROOT / 'voice-reference/prepared/asr-far-end-echo.wav'
+    path = recording_path('asr-far-end-echo')
     raw_detector, clean_detector = TurnDetector(), TurnDetector(InputConfig(onset_ms=240, minimum_ms=260))
     raw_vad, clean_vad = webrtcvad.Vad(2), webrtcvad.Vad(2)
     result = dict(test='physical_speaker_microphone_echo_only', raw_onsets=0, cleaned_onsets=0,

@@ -1,6 +1,4 @@
-"""Signed affinity and actual Qt portrait transitions, using isolated fixtures."""
-import hashlib
-import json
+"""Signed affinity and the Qt relationship panel, using isolated fixtures."""
 import os
 from pathlib import Path
 import sys
@@ -12,11 +10,9 @@ ROOT=Path(os.environ.get('RONOVA_ASSET_ROOT',Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/'scripts'),str(ROOT/'runtime/client-tools')]
 if os.environ.get('RONOVA_CODE_ROOT'): sys.path.insert(0,os.environ['RONOVA_CODE_ROOT'])
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
-from PySide6.QtGui import QImage, QPainter, QPixmap
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QLabel
 from client_app import ClientWindow
-from client_scene import SceneAssets
 from client_controller import DesktopController
 from client_memory import MemoryStore
 from client_affinity import AffinityBar
@@ -160,7 +156,7 @@ class SignedAffinityTests(unittest.TestCase):
         self.assertEqual(self.store.profile()['affinity'],-3)
 
 
-class PortraitWindowTests(unittest.TestCase):
+class RelationshipWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app=QApplication.instance() or QApplication([])
@@ -189,80 +185,25 @@ class PortraitWindowTests(unittest.TestCase):
             self.controller.memory.connection.execute('UPDATE profile SET affinity=?,stage=?',(score,stage))
         self.controller.memory.revision+=1
 
-    def capture_base(self):
-        target=self.window.scene_cache()
-        image=QPixmap(target.size()); image.setDevicePixelRatio(target.devicePixelRatioF())
-        image.fill(Qt.GlobalColor.transparent)
-        painter=QPainter(image); self.window.paint_scene_base(painter); painter.end()
-        return image.toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
-
-    def test_all_five_selected_assets_are_preloaded_and_byte_exact(self):
-        assets=self.window.assets
-        self.assertEqual(set(assets.portraits),{'acquaintance','familiar','close','bond','angry'})
-        names={'acquaintance':'portrait-from-161923-v4.png','familiar':'portrait-familiar-final.png',
-               'close':'portrait-close-final.png','bond':'portrait-bond-final.png','angry':'portrait-angry-final.png'}
-        images=[]
-        for stage,file in names.items():
-            self.assertEqual(assets.portrait_sources[stage].name,file)
-            images.append(assets.portraits[stage]['foreground'].toImage())
-            entry=next(row for row in assets.manifest['assets'] if Path(row['file']).name==file)
-            self.assertEqual(hashlib.sha256(assets.portrait_sources[stage].read_bytes()).hexdigest(),entry['sha256'])
-        for first in range(len(images)):
-            for second in range(first): self.assertNotEqual(images[first],images[second])
-        with patch('client_scene.Image.open',side_effect=AssertionError('image reopened during switch')):
-            for stage in names: assets.set_stage(stage)
+    def test_relationship_changes_reuse_the_scene_background(self):
+        initial=self.window.scene_cache()
+        for score,stage in ((30,'familiar'),(70,'close'),(-1,'angry'),(0,'acquaintance')):
+            with self.subTest(stage=stage):
+                self.seed(score)
+                self.window.refresh()
+                self.assertEqual(self.controller.memory.profile()['stage'],stage)
+                self.assertIs(self.window.scene_cache(),initial)
         self.assertEqual(self.chat.calls,0)
         self.assertFalse(self.controller.call.active)
 
-    def test_generated_portraits_have_faded_crop_edges(self):
-        for stage in ('familiar','close','bond','angry'):
-            image=self.window.assets.portraits[stage]['foreground'].toImage()
-            self.assertTrue(all(image.pixelColor(x,744).alpha()==0 for x in range(596)))
-            self.assertTrue(all(image.pixelColor(x,0).alpha()==0 for x in range(596)))
-            self.assertTrue(all(image.pixelColor(595,y).alpha()<=1 for y in range(745)))
-            values=[image.pixelColor(x,y).alpha() for x in range(60,560,8) for y in range(620,740,4)]
-            self.assertTrue(any(0<alpha<200 for alpha in values))
-            self.assertTrue(any(image.pixelColor(x,y).alpha()>240 for x in range(80,400,8) for y in range(120,500,8)))
-
-    def test_seated_background_does_not_show_through_the_portrait_fade(self):
-        assets=self.window.assets
-        def render():
-            image=QImage(1280,802,QImage.Format.Format_ARGB32_Premultiplied)
-            image.fill(Qt.GlobalColor.transparent)
-            painter=QPainter(image)
-            assets.paint_static(painter)
-            painter.end()
-            return image
-        for stage in ('familiar','close'):
-            with self.subTest(stage=stage):
-                assets.set_stage(stage)
-                with_background=render()
-                background=assets.background
-                assets.background=QPixmap(background.size())
-                assets.background.fill(Qt.GlobalColor.transparent)
-                try:
-                    without_background=render()
-                finally:
-                    assets.background=background
-                # The duplicate must not bleed into the fading legs or title
-                # bar; ambient blur remains in the space beside the phone.
-                self.assertEqual(with_background.copy(334,64,292,738),
-                                 without_background.copy(334,64,292,738))
-                self.assertEqual(with_background.copy(0,0,1280,64),
-                                 without_background.copy(0,0,1280,64))
-                self.assertNotEqual(with_background.copy(650,64,140,738),
-                                    without_background.copy(650,64,140,738))
-
-    def test_refresh_switches_portraits_for_all_scores_and_reset(self):
-        for score,stage in ((30,'familiar'),(70,'close'),(-1,'angry'),(-20,'angry'),(0,'acquaintance')):
-            self.seed(score)
-            self.window.refresh()
-            self.assertEqual(self.window.assets.stage,stage)
+    def test_reset_restores_acquaintance_in_relationship_panel(self):
         self.seed(-20)
         self.window.refresh()
         self.controller.memory.reset_relationship()
         self.window.refresh()
-        self.assertEqual(self.window.assets.stage,'acquaintance')
+        pane=self.window.settings_pane.memory_page
+        pane.refresh(force=True)
+        self.assertIn('相识',pane.relationship_label.text())
 
     def test_an_actual_interaction_crosses_zero_and_updates_the_window(self):
         self.seed(1)
@@ -272,49 +213,8 @@ class PortraitWindowTests(unittest.TestCase):
         self.controller.memory.apply_analysis('offscreen-turn','你真没用',value,
                     profile['memory_epoch'],profile['relationship_epoch'])
         self.window.refresh()
-        self.assertEqual(self.window.assets.stage,'angry')
+        self.assertEqual(self.controller.memory.profile()['stage'],'angry')
         self.assertEqual(self.controller.memory.profile()['affinity'],-2)
-
-    def test_crossfade_starts_at_current_frame_and_finishes_at_target(self):
-        before=self.capture_base()
-        with patch('client_app.time.monotonic',return_value=100):
-            self.window.sync_portrait('familiar')
-            self.assertEqual(self.capture_base(),before)
-        with patch('client_app.time.monotonic',return_value=100.15):
-            middle=self.capture_base()
-            self.assertNotEqual(middle,before)
-            self.assertNotEqual(middle,self.window.scene_cache().toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied))
-        with patch('client_app.time.monotonic',return_value=100.31):
-            self.window.animate_scene()
-            self.assertIsNone(self.window._portrait_transition_from)
-            self.assertEqual(self.capture_base(),self.window.scene_cache().toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied))
-
-    def test_rapid_state_change_continues_from_visible_blend(self):
-        with patch('client_app.time.monotonic',return_value=100): self.window.sync_portrait('familiar')
-        with patch('client_app.time.monotonic',return_value=100.15):
-            middle=self.capture_base()
-            self.window.sync_portrait('angry')
-            self.assertEqual(self.capture_base(),middle)
-        self.assertEqual(self.window.assets.stage,'angry')
-
-    def test_static_scene_is_not_repainted_or_assets_reopened_each_animation_frame(self):
-        with patch.object(self.window.assets,'paint_static',wraps=self.window.assets.paint_static) as paint:
-            with patch('client_app.time.monotonic',return_value=100): self.window.sync_portrait('close')
-            with patch('client_scene.Image.open',side_effect=AssertionError('per-frame image I/O')):
-                for index in range(18):
-                    with patch('client_app.time.monotonic',return_value=100+index*.016):
-                        self.window.animate_scene()
-                        self.capture_base()
-            self.assertEqual(paint.call_count,1)
-            self.window.sync_portrait('close')
-            self.assertEqual(paint.call_count,1)
-
-    def test_resize_cancels_old_viewport_blend_and_keeps_current_stage(self):
-        self.window.sync_portrait('close')
-        self.window.resize(960,602); self.app.processEvents()
-        self.assertIsNone(self.window._portrait_transition_from)
-        self.assertEqual(self.window.assets.stage,'close')
-        self.assertEqual(self.window.scene_cache().width(),round(960*self.window.devicePixelRatioF()))
 
     def test_signed_meter_and_page_show_negative_range_without_clamping_to_zero(self):
         meter=AffinityBar(); meter.resize(70,346); meter.show(); self.app.processEvents()

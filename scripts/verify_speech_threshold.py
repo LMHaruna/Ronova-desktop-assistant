@@ -19,7 +19,8 @@ from voice_input import CALL_CONFIG, SpeechEnergyGate, InputSession, ChineseReco
 
 
 def prerecorded(recognizer, name, noise_rms=180):
-    path = ROOT / f'voice-reference/prepared/{name}.wav'
+    from verify_echo_control import recording_path
+    path = recording_path(name)
     before = hashlib.sha256(path.read_bytes()).hexdigest()
     with wave.open(str(path), 'rb') as source:
         rate = source.getframerate()

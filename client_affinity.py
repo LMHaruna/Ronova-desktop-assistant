@@ -34,8 +34,8 @@ class AffinityBar(QWidget):
         # Keep the rail aligned with the heart while reserving room on its
         # right for the score and above/below for the endpoint text.
         scale = self.height()/346
-        width = 8*scale
-        rail = QRectF(18*scale,10*scale,width,self.height()-20*scale)
+        width = 5*scale
+        rail = QRectF(19.5*scale,10*scale,width,self.height()-20*scale)
         bound = abs(MIN_AFFINITY) if self._value<0 else MAX_AFFINITY
         fill = rail.height()*abs(self._value)/bound
         endpoint = rail.bottom()-fill

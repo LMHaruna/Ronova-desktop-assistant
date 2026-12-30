@@ -1,14 +1,6 @@
 {
   "assets": [
     {
-      "name": "imgPortraitFrom161923V42",
-      "file": "../character-final/qwen-image-3.0/cleaned/portrait-from-161923-v4.png",
-      "bytes": 2038300,
-      "sha256": "24028033a3b030dd76350a742d462c2cb0e0ce246d5fe2e289222975fa1469c6",
-      "width": 1120,
-      "height": 1404
-    },
-    {
       "name": "imgAvatarRonovaOfficial",
       "file": "../character-final/avatar-ronova-chibi.png",
       "bytes": 1981453,
@@ -70,15 +62,6 @@
       "width": "1280",
       "height": "738",
       "viewBox": "0 0 1280 738"
-    },
-    {
-      "name": "imgPortraitFrom161923V41",
-      "file": "imgPortraitFrom161923V41.svg",
-      "bytes": 510,
-      "sha256": "c3ecc1396319aeb442c09dc340957c15977c53c4816ec4b20fb2632b60ce8f68",
-      "width": "597",
-      "height": "739.431",
-      "viewBox": "0 0 597 739.431"
     },
     {
       "name": "imgVector5",
@@ -169,45 +152,6 @@
       "width": "86",
       "height": "4",
       "viewBox": "0 0 86 4"
-    },
-    {
-      "name": "imgPortraitFamiliarFinal",
-      "file": "../character-final/qwen-image-3.0/cleaned/portrait-familiar-final.png",
-      "bytes": 2298403,
-      "sha256": "e6f4cb6a3fd8831cc6bf05025b2e18df985069113d4996f60f9171b79d307eb5",
-      "width": 1024,
-      "height": 1536
-    },
-    {
-      "name": "imgPortraitCloseFinal",
-      "file": "../character-final/qwen-image-3.0/cleaned/portrait-close-final.png",
-      "bytes": 2451650,
-      "sha256": "59c0f14d54d86051b4a8c18e0400bcc209e090e3cdac673a6852299754654bd2",
-      "width": 1024,
-      "height": 1536
-    },
-    {
-      "name": "imgPortraitAngryFinal",
-      "file": "../character-final/qwen-image-3.0/cleaned/portrait-angry-final.png",
-      "bytes": 2172201,
-      "sha256": "8cad362c9993a1d114ee2adadf4e35e1b061957d12a4b6b3e9233e18586175ed",
-      "width": 1064,
-      "height": 1478
-    },
-    {
-      "name": "imgPortraitBondFinal",
-      "file": "../character-final/qwen-image-3.0/cleaned/portrait-bond-final.png",
-      "bytes": 4954280,
-      "sha256": "7f28ce6059248d47d6392729055bd61ed68ba420875e08aac98e13e93c594147",
-      "width": 1664,
-      "height": 2340
     }
-  ],
-  "relationship_portraits": {
-    "acquaintance": "imgPortraitFrom161923V42",
-    "familiar": "imgPortraitFamiliarFinal",
-    "close": "imgPortraitCloseFinal",
-    "angry": "imgPortraitAngryFinal",
-    "bond": "imgPortraitBondFinal"
-  }
+  ]
 }

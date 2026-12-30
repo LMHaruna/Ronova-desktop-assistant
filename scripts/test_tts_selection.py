@@ -104,17 +104,18 @@ class DropdownTests(unittest.TestCase):
             try:
                 window.settings(); QTest.qWait(450)
                 pane=window.settings_pane; pane.choose_models(); QTest.qWait(200)
-                self.assertEqual(set(pane.model_tts_combos),{'gpt','deepseek','qwen_max'})
+                self.assertEqual(set(pane.model_tts_combos),{'gpt','deepseek','qwen_max','qwen4_max'})
                 from PySide6.QtWidgets import QLabel
                 reference_notes = pane.findChildren(QLabel, 'modelVoiceReference')
                 self.assertEqual(reference_notes, [])
                 selected=controller.preferences.engine
                 with patch.object(controller,'apply_preferences',wraps=controller.apply_preferences) as apply:
+                    pane.toggle_provider('deepseek'); QTest.qWait(450)
                     pane.select_model('deepseek')
                     deadline=time.monotonic()+3
-                    while not pane.model_fields['deepseek']['api_key'].isVisible() and time.monotonic()<deadline:
+                    while not pane.model_details['deepseek'].expanded and time.monotonic()<deadline:
                         QTest.qWait(25)
-                    self.assertTrue(pane.model_fields['deepseek']['api_key'].isVisible())
+                    self.assertTrue(pane.provider_key_fields['deepseek'].isVisible())
                     self.assertEqual(controller.preferences.engine,selected)
                     apply.assert_not_called()
                 for engine,combo in pane.model_tts_combos.items():
@@ -122,11 +123,9 @@ class DropdownTests(unittest.TestCase):
                                      ['indextts-2.5','qwen-audio-3.1-tts-next'])
                     self.assertEqual(combo.currentData(),'indextts-2.5')
                     self.assertEqual(getattr(controller.preferences,engine+'_tts_engine'),'indextts-2.5')
-                self.assertIn('https://platform.deepseek.com/api_keys',pane.model_key_links['deepseek'].text())
-                for engine in ('gpt','qwen'):
-                    self.assertIn('https://platform.qianwenai.com/home/api-keys',pane.model_key_links[engine].text())
                 directory=Path(os.environ.get('RONOVA_PREVIEW_DIR',ROOT/'runtime/verification-records/indextts-integration-20261014/ui'))
                 directory.mkdir(parents=True,exist_ok=True)
+                pane.toggle_provider('qwen'); QTest.qWait(450)
                 for engine in ('gpt','deepseek'):
                     pane.select_model(engine)
                     if pane.pending: pane.pending.result(3); pane.refresh()

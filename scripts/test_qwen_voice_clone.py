@@ -69,6 +69,17 @@ class CloneTests(unittest.TestCase):
             self.session.request.return_value = self.policy(upload_host=host)
             with self.assertRaises(EnrollmentError): self.client.upload(self.audio)
             self.session.request.assert_called_once()
+    def test_existing_bound_voice_is_preferred_over_newer_cloud_entries(self):
+        other = {'target_model':TARGET_MODEL,'status':'OK','voice_id':TARGET_MODEL+'-ronova-newer'}
+        bound = {**other,'voice_id':VOICE}
+        self.session.request.side_effect = [
+            reply({'output':{'voice_list':[other]*50}}),
+            reply({'output':{'voice_list':[bound]}}),
+        ]
+        self.assertEqual(self.client.find_ready_ronova_voice(TARGET_MODEL,preferred=VOICE),VOICE)
+        pages = [call.kwargs['json']['input']['page_index'] for call in self.session.request.call_args_list]
+        self.assertEqual(pages,[0,1])
+
     def test_create_uses_realtime_enrollment_protocol_and_model(self):
         self.session.request.return_value = reply({'output':{'voice_id':VOICE}})
         self.assertEqual(self.client.create('oss://dashscope-instant/account/sample.wav'),VOICE)

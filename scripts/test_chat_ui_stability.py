@@ -11,15 +11,13 @@ from unittest.mock import patch
 ROOT=Path(os.environ.get('RONOVA_ASSET_ROOT',Path(__file__).resolve().parents[1]))
 sys.path[:0]=[str(ROOT),str(ROOT/'scripts'),str(ROOT/'runtime/client-tools')]
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
-from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QTextDocument
+from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication,QLabel
 from client_app import ClientWindow
 from client_controller import DesktopController
 from client_fixtures import FakeCall,fake_router
 from client_store import Preferences
-from client_theme import COLORS
 from qwen_tts_next import TTS_NEXT
 
 
@@ -60,6 +58,8 @@ class ChatUiTests(unittest.TestCase):
     def models(self):
         self.window.settings();self.settle(230)
         pane=self.window.settings_pane;pane.choose_models();self.settle(200)
+        pane.toggle_provider('qwen')
+        self.until(lambda:pane.provider_key_fields['qwen'].isVisible())
         pane.select_model('gpt');self.pending(pane)
         self.until(lambda:pane.model_details['gpt'].get_reveal()==1)
         return pane
@@ -104,7 +104,7 @@ class ChatUiTests(unittest.TestCase):
         self.assertEqual(history.toPlainText(),'');self.assertEqual(history.action_buttons,{})
         self.assertEqual(history.reply_avatars,{})
 
-    def test_voice_picker_expands_inline_rebounds_and_fits_the_model_form(self):
+    def test_voice_picker_expands_inline_without_overshoot_and_fits_the_model_form(self):
         pane=self.models();picker=pane.model_tts_combos['gpt'];outer=pane.model_details['gpt']
         self.assertEqual(picker.foldout.height(),0);initial=outer.height()
         reveals=[];picker.foldout.animation.valueChanged.connect(lambda value:reveals.append(float(value)))
@@ -112,14 +112,15 @@ class ChatUiTests(unittest.TestCase):
         self.settle(80)
         self.assertGreater(picker.foldout.get_reveal(),0)
         self.until(lambda:picker.foldout.get_reveal()==1 and picker.foldout.animation.state().name=='Stopped')
-        self.assertGreater(max(reveals),1)
+        self.assertTrue(all(0 <= value <= 1 for value in reveals))
+        self.assertGreater(max(reveals),0)
         self.assertGreater(outer.height(),initial)
         self.assertLessEqual(picker.header.title.fontMetrics().horizontalAdvance(picker.currentText()),picker.header.title.width())
         for option in picker.options:
             self.assertTrue(option.isVisible())
             self.assertLessEqual(option.mapTo(outer,option.rect().bottomLeft()).y(),outer.height())
         self.capture('tts-inline-open.png')
-        draft=pane.model_fields['gpt']['api_key'];draft.setText('unchanged-offline-draft')
+        draft=pane.provider_key_fields['qwen'];draft.setText('unchanged-offline-draft')
         QTest.mouseClick(picker.header,Qt.MouseButton.LeftButton);self.settle(50)
         QTest.mouseClick(picker.header,Qt.MouseButton.LeftButton)
         self.until(lambda:picker.foldout.get_reveal()==1)
@@ -141,8 +142,12 @@ class ChatUiTests(unittest.TestCase):
         self.assertEqual(self.chat.calls,0)
         self.capture('tts-selected-gray-link.png')
 
-    def test_tts_next_opens_its_key_under_each_text_model_and_saves_in_place(self):
+    def test_tts_next_uses_the_central_key_under_each_text_model(self):
         pane = self.models()
+        with patch('qwen_voice_clone.VoiceEnrollment.find_ready_ronova_voice',
+                   side_effect=lambda model,preferred='':model+'-ronova-test'):
+            pane.provider_key_fields['qwen'].setText('shared-fixture-key')
+            pane.provider_key_buttons['qwen'].click(); self.pending(pane)
         def choose(engine, voice):
             picker = pane.model_tts_combos[engine]
             QTest.mouseClick(picker.header,Qt.MouseButton.LeftButton)
@@ -153,53 +158,42 @@ class ChatUiTests(unittest.TestCase):
         gpt = pane.tts_next_forms['gpt']
         self.assertFalse(gpt.isVisible())
         choose('gpt',TTS_NEXT)
-        self.until(gpt.api_key.isVisible)
+        self.until(gpt.save.isVisible)
         self.assertEqual(pane.expanded_model,'gpt')
         self.assertEqual(self.controller.preferences.gpt_tts_engine,'indextts-2.5')
-        gpt.api_key.clear(); gpt.save.click(); self.pending(pane)
-        self.assertTrue(gpt.api_key.isVisible())
-        self.assertEqual(self.controller.preferences.gpt_tts_engine,'indextts-2.5')
-        gpt.api_key.setText('inline-fixture-key'); gpt.save.click(); self.pending(pane)
+        gpt.save.click(); self.pending(pane)
         self.assertEqual(self.controller.preferences.gpt_tts_engine,TTS_NEXT)
-        self.assertEqual(self.controller.models.snapshot()[TTS_NEXT].api_key,'inline-fixture-key')
+        self.assertEqual(self.controller.models.snapshot()[TTS_NEXT].api_key,'shared-fixture-key')
         self.assertEqual(self.controller.preferences.deepseek_tts_engine,'indextts-2.5')
         self.capture('tts-next-inline.png')
 
         self.router.factories['deepseek'] = lambda:fake_router()[0].backends['gpt']
+        pane.toggle_provider('deepseek')
+        self.until(lambda:pane.provider_key_fields['deepseek'].isVisible())
         pane.select_model('deepseek'); self.pending(pane)
         self.until(lambda:pane.model_details['deepseek'].form.isVisible() and
                           pane.model_details['deepseek'].get_reveal()==1)
         deepseek = pane.tts_next_forms['deepseek']
         self.assertFalse(deepseek.isVisible())
         choose('deepseek',TTS_NEXT)
-        self.until(deepseek.api_key.isVisible)
-        self.assertEqual(deepseek.api_key.text(),'inline-fixture-key')
+        self.until(deepseek.save.isVisible)
+        self.assertEqual(pane.provider_key_fields['qwen'].text(),'shared-fixture-key')
         choose('deepseek','indextts-2.5')
         self.until(lambda:not deepseek.isVisible())
         self.assertEqual(pane.expanded_model,'deepseek')
         self.assertEqual(self.controller.preferences.deepseek_tts_engine,'indextts-2.5')
 
-    def test_gray_api_links_open_their_exact_webpages_on_a_click(self):
+    def test_api_key_buttons_open_their_exact_webpages(self):
         pane=self.models()
         expected={'qwen':'https://platform.qianwenai.com/home/api-keys',
-                  'gpt':'https://platform.qianwenai.com/home/api-keys',
                   'deepseek':'https://platform.deepseek.com/api_keys'}
-        for engine,url in expected.items():
-            for name,detail in pane.model_details.items():detail.animate(name==engine)
-            self.settle(420)
-            link=pane.model_key_links[engine]
-            self.assertIn(f"color:{COLORS['muted']}",link.text())
-            doc=QTextDocument();doc.setDocumentMargin(0);doc.setDefaultFont(link.font())
-            doc.setHtml(link.text());doc.setTextWidth(link.contentsRect().width())
-            point=None
-            for y in range(2,int(doc.size().height()),2):
-                for x in range(4,link.width()-4,4):
-                    if doc.documentLayout().anchorAt(QPointF(x,y))==url:
-                        point=QPoint(x,y+round((link.height()-doc.size().height())/2));break
-                if point is not None:break
-            self.assertIsNotNone(point)
+        for provider,url in expected.items():
+            if not pane.provider_details[provider].expanded:
+                pane.toggle_provider(provider)
+            link=pane.provider_key_links[provider]
+            self.until(link.isVisible)
             with patch('client_panels.QDesktopServices.openUrl',return_value=True) as opened:
-                QTest.mouseClick(link,Qt.MouseButton.LeftButton,pos=point);self.app.processEvents()
+                QTest.mouseClick(link,Qt.MouseButton.LeftButton);self.app.processEvents()
                 opened.assert_called_once()
                 self.assertEqual(opened.call_args.args[0].toString(),url)
         self.assertEqual(self.chat.calls,0)

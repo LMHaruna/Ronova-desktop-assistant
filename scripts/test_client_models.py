@@ -74,6 +74,7 @@ class ProfileTests(unittest.TestCase):
         profile = self.models.snapshot()['qwen']
         config = self.models.config('qwen',replace(profile,url=profile.url+'?model=old-value'))
         self.assertTrue(config.endpoint().endswith('?model='+MODEL))
+        self.models.realtime = replace(self.models.realtime,voice=MODEL+'-ronova-test',voice_target_model=MODEL)
         with self.assertRaises(ChatError): self.models.config('qwen',replace(profile,model='incompatible-model')).validate()
         for url in ('wss://example.test?api_key=private','wss://example.test#fragment','wss://user:pass@example.test'):
             with self.assertRaises((ValueError,ChatError)):
@@ -161,11 +162,15 @@ class DesktopModelTests(unittest.TestCase):
     def test_changing_credentials_stops_current_call_and_does_not_restart_capture(self):
         self.controller.start_call().result(2)
         profile = self.controller.models.snapshot()['qwen']
-        self.assertTrue(self.controller.configure_model('qwen',profile.model,profile.url,'new-customer-key').result(3))
+        with patch('qwen_voice_clone.VoiceEnrollment.find_ready_ronova_voice',return_value=MODEL+'-ronova-test'):
+            self.assertTrue(self.controller.configure_model('qwen',profile.model,profile.url,'new-customer-key').result(3))
         self.assertFalse(self.controller.call.active); self.assertFalse(self.controller.call_requested)
         self.assertEqual(len(self.controller.call.starts),1); self.assertEqual(self.chat.calls,0)
 
     def test_saving_identical_settings_preserves_running_call_and_context_revision(self):
+        profile = self.controller.models.snapshot()['qwen']
+        with patch('qwen_voice_clone.VoiceEnrollment.find_ready_ronova_voice',return_value=MODEL+'-ronova-test'):
+            self.assertTrue(self.controller.configure_model('qwen',profile.model,profile.url,profile.api_key).result(3))
         self.controller.start_call().result(2)
         before = self.chat._revision; stops = len(self.controller.call.stops)
         profile = self.controller.models.snapshot()['qwen']

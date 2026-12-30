@@ -13,16 +13,21 @@ import uuid
 from PySide6.QtCore import (QEasingCurve, QEvent, QMimeData, QObject, QPoint, QPointF,
                             QRect, QRectF, QSize, Qt, QThreadPool, QTimer, QUrl, QVariantAnimation, Signal)
 from PySide6.QtGui import (QColor, QCursor, QDrag, QGuiApplication, QIcon, QImage, QPainter,
-                           QPainterPath, QPalette, QPen, QPixmap, QRegion, QTextLayout, QTextOption)
+                           QPainterPath, QPen, QPixmap, QRegion, QTextLayout, QTextOption)
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QHBoxLayout, QInputDialog,
-                               QLabel, QListView, QListWidget, QListWidgetItem, QMenu, QPushButton,
+                               QLabel, QListView, QListWidget, QListWidgetItem, QPushButton,
                                QSizePolicy, QSlider, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                                QToolTip, QVBoxLayout, QWidget)
 
 from client_desktop_native import (ExplorerDesktop, FVO_CUSTOMPOSITION, FWF_AUTOARRANGE,
                                    FWF_NOICONS, LAYOUT_FLAGS, SHELL_ID_LIST_MIME, desktop_icon_details)
 from client_shell import WINDOW_FLAGS, WindowDrag, constrain
+from client_controls import PopupMenu
+from client_motion import start_motion
+from PySide6.QtCore import QPropertyAnimation
+from PySide6.QtWidgets import QGraphicsOpacityEffect
 from client_theme import COLORS, themed
+from client_desktop_sort import classify, eligible, qwen_suggestions
 
 
 FAVORITES = 'favorites'
@@ -30,7 +35,7 @@ UNASSIGNED = 'unassigned'
 MACHINE_NAME = '本机配置'
 OUTSIDE = 'desktop'
 DEFAULT_TRANSPARENCY = 80
-DEFAULT_GROUPS = ((UNASSIGNED, '未分类'), ('ai', 'AI'), ('work', '工作'), ('network', '网络'), ('games', '游戏'))
+DEFAULT_GROUPS = ((UNASSIGNED, '未分类'),)
 PANEL_FLAGS = WINDOW_FLAGS | Qt.WindowType.WindowStaysOnBottomHint
 ITEM_MIME = 'application/x-ronova-desktop-items'
 ITEM_KEY = Qt.ItemDataRole.UserRole
@@ -171,6 +176,44 @@ class OrganizerLayout:
         temporary.replace(path)
 
 
+def left_layout(area, sizes):
+    """Prefer the original order when it packs as tightly as sorted columns."""
+    sizes = list(sizes)
+    widths = {key:size.width() for key,size in sizes}
+    candidates = (sizes, sorted(sizes,key=lambda item:item[1].width(),reverse=True),
+                  sorted(sizes,key=lambda item:item[1].height(),reverse=True))
+    layouts = (_pack_columns(area,order) for order in candidates)
+    return min((layout for layout in layouts if layout is not None),
+               key=lambda layout:max((point.x()+widths[key] for key,point in layout.items()),default=0),
+               default=None)
+
+
+def _pack_columns(area, sizes):
+    """Fill vertical columns in panel order, reusing gaps in earlier columns."""
+    columns = []
+    result = {}
+    for key,size in sizes:
+        if size.height()>area.height() or size.width()>area.width():
+            return None
+        for column in columns:
+            if column['height'] + size.height() <= area.height():
+                break
+        else:
+            column = {'width':0, 'height':0, 'entries':[]}
+            columns.append(column)
+        column['entries'].append((key,column['height']))
+        column['width'] = max(column['width'],size.width())
+        column['height'] += size.height() + PANEL_GAP
+    x = area.left()
+    for column in columns:
+        if x + column['width'] > area.right()+1:
+            return None
+        for key,offset in column['entries']:
+            result[key] = QPoint(x,area.top()+offset)
+        x += column['width'] + PANEL_GAP
+    return result
+
+
 def wallpaper_image(size):
     if os.name != 'nt' or size.isEmpty():
         return QImage()
@@ -207,7 +250,7 @@ class PanelResize(QWidget):
         painter = QPainter(self)
         # A nonzero alpha keeps the edge reachable on a layered Windows window.
         painter.fillRect(self.rect(), QColor(255, 255, 255, 8))
-        if self.edges == (Qt.Edge.RightEdge | Qt.Edge.BottomEdge):
+        if self.parentWidget().underMouse() and self.edges == (Qt.Edge.RightEdge | Qt.Edge.BottomEdge):
             painter.setPen(QPen(QColor(240, 235, 240, 145), 1))
             painter.drawLine(4, 11, 11, 4)
             painter.drawLine(8, 11, 11, 8)
@@ -313,7 +356,7 @@ class PanelItemDelegate(QStyledItemDelegate):
     def __init__(self, view):
         super().__init__(view)
         self.view = view
-        self.gap = 3 if view.panel.key == FAVORITES else 6
+        self.gap = 5
         self.labels = {}
 
     def label_layout(self, text):
@@ -333,6 +376,23 @@ class PanelItemDelegate(QStyledItemDelegate):
                 line.setPosition(QPointF(0, height))
                 height += line.height()
             layout.endLayout()
+            if layout.lineCount()>2:
+                second=layout.lineAt(1)
+                start=second.textStart()
+                raw=text.encode('utf-16-le')
+                prefix=raw[:start*2].decode('utf-16-le')
+                tail=self.view.fontMetrics().elidedText(raw[start*2:].decode('utf-16-le'),Qt.TextElideMode.ElideRight,width-2)
+                layout=QTextLayout(prefix+tail,font)
+                layout.setTextOption(options)
+                layout.beginLayout()
+                height=0.
+                for _ in range(2):
+                    line=layout.createLine()
+                    if not line.isValid(): break
+                    line.setLineWidth(width)
+                    line.setPosition(QPointF(0,height))
+                    height+=line.height()
+                layout.endLayout()
             self.labels[key] = layout, ceil(height)
         return self.labels[key]
 
@@ -365,7 +425,10 @@ class PanelItemDelegate(QStyledItemDelegate):
             icon_height = size.height()
         label, _ = self.label_layout(text)
         selected = appearance.state & QStyle.StateFlag.State_Selected
-        painter.setPen(QColor(COLORS['text']) if selected else appearance.palette.color(QPalette.ColorRole.Text))
+        if not selected:
+            painter.setPen(QColor(0,0,0,165))
+            label.draw(painter,QPointF(rect.left()+6,top+icon_height+self.gap+1))
+        painter.setPen(QColor(COLORS['text'] if selected else '#ffffff'))
         label.draw(painter, QPointF(rect.left() + 6, top + icon_height + self.gap))
         painter.restore()
 
@@ -407,9 +470,23 @@ class PanelItems(QListWidget):
         self.setAutoFillBackground(False)
         self.viewport().setAutoFillBackground(False)
         self.setMouseTracking(True)
-        self.itemActivated.connect(lambda item: panel.organizer.open_item(item.data(ITEM_KEY)))
+        self.itemActivated.connect(self.activate_item)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.item_menu)
+
+    def activate_item(self, item):
+        key = item.data(ITEM_KEY)
+        self.clearSelection()
+        self.panel.organizer.open_item(key)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.clearSelection()
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.Leave and not QGuiApplication.mouseButtons():
+            self.clearSelection()
+        return super().viewportEvent(event)
 
     def event(self, event):
         result = super().event(event)
@@ -501,7 +578,10 @@ class PanelItems(QListWidget):
             drag.setPixmap(preview)
             size = preview.deviceIndependentSize()
             drag.setHotSpot(QPointF(size.width() / 2, size.height() / 2).toPoint())
-            self.panel.organizer.drag_items(drag, keys)
+            try:
+                self.panel.organizer.drag_items(drag, keys)
+            finally:
+                self.clearSelection()
 
     def drop_keys(self, event):
         mime = event.mimeData()
@@ -545,6 +625,16 @@ class PanelItems(QListWidget):
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        if not self.count() or not self.drop_hint.isNull():
+            overlay=QPainter(self.viewport())
+            overlay.setRenderHint(QPainter.RenderHint.Antialiasing)
+            overlay.setPen(QColor('#ffffff'))
+            if not self.count():
+                overlay.drawText(self.viewport().rect(),Qt.AlignmentFlag.AlignCenter,'拖入文件')
+            if not self.drop_hint.isNull():
+                overlay.setBrush(QColor(255,255,255,32))
+                overlay.drawRoundedRect(self.viewport().rect().adjusted(2,2,-2,-2),10,10)
+            overlay.end()
         if not self.drop_hint.isNull():
             painter = QPainter(self.viewport())
             if self.drop_on_icon:
@@ -558,7 +648,7 @@ class PanelItems(QListWidget):
             old = self.drop_hint
             self.drop_hint = hint
             self.drop_on_icon = on_icon
-            self.viewport().update(old.united(hint).adjusted(-1, -1, 1, 1))
+            self.viewport().update()
 
     def update_drop_hint(self):
         _, hint = self.insertion_at(self.drag_point, self.drag_keys)
@@ -744,7 +834,7 @@ class PanelBackdrop(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         shape = QPainterPath()
-        shape.addRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 11, 11)
+        shape.addRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 15, 15)
         panel = self.panel
         transparency = panel.transparency if panel.preview_transparency is None else panel.preview_transparency
         opacity = (100 - transparency) / 100
@@ -752,13 +842,14 @@ class PanelBackdrop(QWidget):
         source = QRect(panel.pos() - origin, self.size())
         has_wallpaper = not image.isNull() and image.rect().contains(source)
         painter.fillPath(shape, QColor(0, 0, 2, 2 if has_wallpaper else max(2, round(opacity * 255))))
-        if opacity and has_wallpaper:
+        if opacity and has_wallpaper and not panel.native_blur:
             painter.save()
             painter.setClipPath(shape)
             painter.setOpacity(opacity)
             painter.drawImage(self.rect(), image, source)
             painter.restore()
-        painter.setPen(QPen(QColor(245, 238, 246, 78), 1))
+        painter.fillPath(shape,QColor(20,24,32,round(145*min(1,opacity*5))))
+        painter.setPen(QPen(QColor(255,255,255,45),1))
         painter.drawPath(shape)
 
 class GroupPanel(QWidget):
@@ -779,7 +870,11 @@ class GroupPanel(QWidget):
         font = QGuiApplication.font()
         font.setPixelSize(13)
         self.setFont(font)
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(STYLE+themed("""
+            QListWidget::item { border-radius:9px; }
+            QListWidget::item:hover { background:rgba(255,255,255,36); }
+            QListWidget::item:selected { background:$selection; border-color:$muted; }
+        """))
         self.setMinimumSize(self.width_for(1) - GRID_FLEX, grid.height() + self.EXTRA_HEIGHT - GRID_FLEX)
         self.setMaximumWidth(self.width_for(self.max_columns) + GRID_FLEX)
         self.backdrop = PanelBackdrop(self)
@@ -797,13 +892,21 @@ class GroupPanel(QWidget):
         self.title = QLabel()
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         title_font = self.font()
-        title_font.setPixelSize(15)
-        title_font.setBold(True)
+        title_font.setPixelSize(13)
+        title_font.setBold(False)
         self.title.setFont(title_font)
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         header_layout.addWidget(self.title, 1)
-        self.menu = QPushButton('...')
+        self.count_label=QLabel('0')
+        self.count_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        header_layout.addWidget(self.count_label)
+        self.menu = QPushButton('···')
+        self.menu.setStyleSheet('QPushButton{border:none;padding:0;} QPushButton:hover{background:rgba(255,255,255,35);}')
+        self.menu_fade=QGraphicsOpacityEffect(self.menu)
+        self.menu.setGraphicsEffect(self.menu_fade)
+        self.menu_fade.setOpacity(0)
+        self.menu.installEventFilter(self)
         self.menu.setFixedSize(26, 23)
         self.menu.setToolTip('分区选项')
         if key == FAVORITES:
@@ -812,9 +915,18 @@ class GroupPanel(QWidget):
             self.menu.clicked.connect(lambda: organizer.group_menu(self))
         header_layout.addWidget(self.menu)
         layout.addWidget(header)
-        self.drag = WindowDrag(header, self, self.move_partition, started=self.begin_move)
+        self.drag = WindowDrag(header, self, self.move_partition, started=self.begin_move,finished=lambda _:self.guide.hide())
         self.items = PanelItems(self)
         layout.addWidget(self.items, 1)
+        for signal in (self.items.model().rowsInserted,self.items.model().rowsRemoved,self.items.model().modelReset):
+            signal.connect(self.update_count)
+        self.guide=QWidget(self)
+        self.guide.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.guide.hide()
+        self.fade=QPropertyAnimation(self,b'windowOpacity',self,duration=180,startValue=0.,endValue=1.)
+        self.slide=QPropertyAnimation(self,b'pos',self,duration=300)
+        self.slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.native_blur=False
         self.set_name(name)
         self.handles = [
             PanelResize(self, Qt.Edge.LeftEdge, Qt.CursorShape.SizeHorCursor),
@@ -836,6 +948,37 @@ class GroupPanel(QWidget):
         self.snap_animation.setDuration(SNAP_DURATION)
         self.snap_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.snap_animation.valueChanged.connect(self.render_snap)
+
+    def update_count(self,*_):
+        self.count_label.setText(str(self.items.count()))
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        if QGuiApplication.platformName()=='windows' and not self.native_blur:
+            try:
+                class Composition(ctypes.Structure):
+                    _fields_=[('attribute',ctypes.c_int),('data',ctypes.c_void_p),('size',ctypes.c_size_t)]
+                policy=(ctypes.c_int*4)(3,0,0,0)
+                info=Composition(19,ctypes.addressof(policy),ctypes.sizeof(policy))
+                self.native_blur=bool(ctypes.windll.user32.SetWindowCompositionAttribute(
+                    ctypes.c_void_p(int(self.winId())),ctypes.byref(info)))
+            except (AttributeError,OSError):
+                self.native_blur=False
+
+    def enterEvent(self,event):
+        self.menu_fade.setOpacity(1)
+        for handle in self.handles: handle.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self,event):
+        if not self.menu.hasFocus(): self.menu_fade.setOpacity(0)
+        for handle in self.handles: handle.update()
+        super().leaveEvent(event)
+
+    def eventFilter(self,obj,event):
+        if obj is self.menu and event.type() in (QEvent.Type.FocusIn,QEvent.Type.FocusOut):
+            self.menu_fade.setOpacity(float(self.underMouse() or event.type()==QEvent.Type.FocusIn))
+        return super().eventFilter(obj,event)
 
     def set_name(self, name):
         self.title.setText(name)
@@ -877,6 +1020,8 @@ class GroupPanel(QWidget):
                 and bounds.height() >= self.minimumHeight())
 
     def begin_move(self):
+        self.slide.stop()
+        self.save_timer.start()
         self.complete_snap()
         self.move_size = self.size()
         self.organizer.raise_panel(self)
@@ -886,7 +1031,14 @@ class GroupPanel(QWidget):
         area = screen.availableGeometry()
         size = self.move_size if self.drag.dragging else self.size()
         raw = QRect(constrain(point, size, area), size)
-        self.follow_bounds(raw, self.organizer.align_partition(self, raw, area), allow_overlap=True)
+        target=self.organizer.align_partition(self,raw,area)
+        self.follow_bounds(raw,target,allow_overlap=True)
+        self.guide.setGeometry(self.rect())
+        self.guide.setStyleSheet('background:transparent;border-radius:15px;'+
+            ('border-left:2px solid #95d4ff;' if target.x()!=raw.x() else '')+
+            ('border-top:2px solid #95d4ff;' if target.y()!=raw.y() else ''))
+        self.guide.raise_()
+        self.guide.setVisible(self.drag.dragging and target!=raw)
 
     def resize_from(self, original, edges, delta, row_height, *, final=False):
         screen = QGuiApplication.screenAt(original.center()) or QGuiApplication.primaryScreen()
@@ -972,7 +1124,7 @@ class GroupPanel(QWidget):
         super().resizeEvent(event)
 
     def moveEvent(self, event):
-        if self.isVisible():
+        if self.isVisible() and self.slide.state()!=QVariantAnimation.State.Running:
             self.save_timer.start()
         if hasattr(self, 'backdrop'):
             self.backdrop.update()
@@ -984,9 +1136,15 @@ class GroupPanel(QWidget):
 
 class DesktopOrganizer(QObject):
     icon_ready = Signal(int, str, str, QImage)
+    sorted_items = Signal(int, object, object, object)
 
-    def __init__(self, root):
+    def __init__(self, root, controller=None):
         super().__init__()
+        self.controller = controller
+        self.pending_sort = {}
+        self.sort_running = False
+        self.sort_requested = False
+        self.sorted_items.connect(self.finish_sort, Qt.ConnectionType.QueuedConnection)
         self.state_path = Path(root) / 'data' / 'desktop-organizer.json'
         self.restore_path = self.state_path.with_name('desktop-organizer-restore.json')
         self.state = OrganizerLayout.load(self.state_path)
@@ -1018,6 +1176,8 @@ class DesktopOrganizer(QObject):
 
     def hide(self):
         self.watch.stop()
+        self.pending_sort.clear()
+        self.sort_running = self.sort_requested = False
         self.capture_hidden = False
         for panel in self.windows():
             panel.complete_snap()
@@ -1116,10 +1276,7 @@ class DesktopOrganizer(QObject):
     def initial_assignments(self, items):
         if self.state.outside_by_default:
             return
-        fallback = UNASSIGNED if UNASSIGNED in dict(self.state.groups) else next(
-            (key for key, _ in self.state.groups), FAVORITES)
-        defaults = {key: FAVORITES if self.system_item(key) else fallback for key in items
-                    if key not in self.state.placements and desktop_folder_id(key) is None}
+        defaults = {key: FAVORITES for key in items if self.system_item(key)}
         migrated = replace(self.state, placements={**defaults, **self.state.placements}, outside_by_default=True)
         if not self.commit(migrated):
             raise OSError('无法保存现有桌面分类')
@@ -1169,13 +1326,16 @@ class DesktopOrganizer(QObject):
 
     def favorites_menu(self):
         panel = self.favorites
-        menu = QMenu(panel)
+        menu = PopupMenu(panel)
         menu.setFont(panel.font())
         create = menu.addAction('新建分区')
+        align = menu.addAction('分区靠左对齐')
         transparency = menu.addAction('调整背景透明度')
         action = menu.exec(panel.menu.mapToGlobal(panel.menu.rect().bottomLeft()))
         if action is create:
             self.add_group(panel)
+        elif action is align:
+            self.align_left()
         elif action is transparency:
             self.change_transparency(panel)
 
@@ -1217,9 +1377,67 @@ class DesktopOrganizer(QObject):
                 panel.show()
             self.restore_panel_order()
             self.watch.start()
+            if self.auto_align():
+                self.align_left()
         except (OSError, ValueError, TypeError, KeyError) as error:
             self.hide()
             self.show_error(f'无法开启桌面整理：{error}')
+
+    def auto_align(self):
+        return self.controller is not None and self.controller.preferences.organizer_align
+
+    def align_left(self):
+        if self.desktop is None or self.capture_hidden:
+            return
+        screens = {}
+        for panel in (self.favorites, *(self.panels[key] for key,_ in self.state.groups)):
+            if panel.slide.state()==QVariantAnimation.State.Running:
+                panel.slide.setCurrentTime(panel.slide.duration())
+            panel.complete_snap()
+            screen = QGuiApplication.screenAt(panel.geometry().center()) or QGuiApplication.primaryScreen()
+            screens.setdefault(screen,[]).append(panel)
+        positions = {}
+        for screen,panels in screens.items():
+            area = screen.availableGeometry().adjusted(10,10,-10,-10)
+            layout = left_layout(area,[(panel,panel.size()) for panel in panels])
+            if layout is None:
+                self.show_error('当前屏幕空间不足，请缩小分区后再对齐')
+                return
+            positions.update(layout)
+        previous = {panel:panel.pos() for panel in positions}
+        settings = dict(self.state.panels)
+        for panel,point in positions.items():
+            panel.move(point)
+            panel.save_timer.stop()
+            settings[panel.key] = self.panel_settings(panel)
+        previous_icons = {}
+        try:
+            outside = self.items.keys() - self.masked_icons.keys()
+            moves,blocked = self.outside_moves(outside,self.masked_icons)
+            if blocked:
+                raise OSError('框外图标没有可用空位')
+            if moves:
+                previous_icons = {key:self.items[key] for key in moves}
+                self.desktop.position_icons(moves)
+                self.items = self.desktop.positions()
+            if self.commit(replace(self.state,panels=settings,layers=self.front_order)):
+                for panel,point in positions.items():
+                    if panel.isVisible() and previous[panel]!=point:
+                        panel.slide.stop()
+                        panel.slide.setStartValue(previous[panel])
+                        panel.slide.setEndValue(point)
+                        start_motion(panel.slide)
+                return
+        except OSError as error:
+            self.show_error(f'无法对齐分区：{error}')
+        for panel,point in previous.items():
+            panel.move(point)
+        if previous_icons and self.desktop is not None:
+            try:
+                self.desktop.position_icons(previous_icons)
+                self.items = self.desktop.positions()
+            except OSError as error:
+                self.show_error(f'无法恢复框外图标位置：{error}')
 
     def wallpaper_for(self, point):
         screen = QGuiApplication.screenAt(point) or QGuiApplication.primaryScreen()
@@ -1242,7 +1460,7 @@ class DesktopOrganizer(QObject):
                     return point
         return None
 
-    def add_panel(self, key, name, count):
+    def add_panel(self, key, name, count, *, require_space=False):
         settings = self.state.panels.get(key, PanelSettings())
         panel = GroupPanel(self, key, name, self.grid, settings)
         if settings.bounds:
@@ -1266,11 +1484,15 @@ class DesktopOrganizer(QObject):
                     continue
                 break
             else:
+                if require_space:
+                    panel.deleteLater()
+                    return None
                 panel.move(constrain(self.favorites.geometry().topRight() + QPoint(PANEL_GAP, PANEL_GAP),
                                      panel.size(), self.area))
         self.panels[key] = panel
         if self.watch.isActive():
             panel.show()
+            start_motion(panel.fade)
         return panel
 
     @staticmethod
@@ -1605,6 +1827,7 @@ class DesktopOrganizer(QObject):
                 self.set_items(items, relocate_new=relocate_new, replaced_folders=replaced_folders)
             elif self.masked_icons or self.desktop.desktop_size() != self.masked_size:
                 self.sync_icon_mask(self.masked_icons)
+            self.start_sort()
         except OSError as error:
             self.hide()
             self.show_error(f'无法读取桌面图标：{error}')
@@ -1622,6 +1845,10 @@ class DesktopOrganizer(QObject):
 
     def set_items(self, items, *, relocate_new=True, replaced_folders=()):
         new = tuple(key for key in items if key not in self.items or key in replaced_folders)
+        self.pending_sort = {key:stamp for key,stamp in self.pending_sort.items() if key in items}
+        for key in new:
+            if key not in self.state.placements and eligible(key):
+                self.pending_sort[key] = time.monotonic()
         self.items = items
         self.icons = {key: value for key, value in self.icons.items() if key in items and key not in replaced_folders}
         self.arrange(new if relocate_new else ())
@@ -1630,6 +1857,125 @@ class DesktopOrganizer(QObject):
             icon_size = self.favorites.items.iconSize().width()
             limit = floor(icon_size * self.icon_scale)
             QThreadPool.globalInstance().start(lambda: self.load_icons(generation, new, limit))
+
+    def sortable(self, key):
+        group = self.state.placements.get(key)
+        return group is None or (group == UNASSIGNED and dict(self.state.groups).get(group) == '未分类')
+
+    def organize_now(self):
+        if self.desktop is None:
+            return
+        self.refresh_items()
+        self.pending_sort.update({key:0 for key in self.items if eligible(key)
+                                  and self.sortable(key)})
+        self.sort_requested = True
+        self.start_sort()
+
+    def start_sort(self):
+        if self.controller is None or self.desktop is None or self.sort_running or self.capture_hidden:
+            return
+        prefs = self.controller.preferences
+        if not (prefs.organizer_sort or self.sort_requested):
+            return
+        cutoff = time.monotonic()-2
+        self.pending_sort = {key:stamp for key,stamp in self.pending_sort.items() if self.sortable(key)}
+        batch = {key:stamp for key,stamp in self.pending_sort.items() if stamp<=cutoff}
+        if not batch:
+            self.sort_requested = False
+            return
+        snapshot = self.state
+        groups = {k:v for k,v in snapshot.groups if k != UNASSIGNED or v != '未分类'}
+        examples = {key:group for key,group in self.state.placements.items()
+                    if key in self.items and group in groups}
+        targets = {}
+        for key in (*batch,*examples):
+            if key.endswith('.lnk'):
+                try:
+                    targets[key] = self.desktop.shortcut_target(key)
+                except OSError:
+                    pass
+        generation = self.icon_generation
+        manual = self.sort_requested
+        self.sort_requested = False
+        self.sort_running = True
+
+        def suggest(keys, titles):
+            if not self.controller.preferences.organizer_cloud or generation != self.icon_generation:
+                return {}
+            try:
+                config = self.controller.models.config('qwen_max')
+                return qwen_suggestions(keys,titles,config)
+            except (OSError,ValueError,KeyError,TypeError,IndexError,RuntimeError):
+                return {}
+
+        def run():
+            try:
+                result, degraded = classify(batch,groups,examples,targets,suggest if prefs.organizer_cloud else None)
+            except Exception:
+                result, degraded = {}, True
+            self.sorted_items.emit(generation,batch,result,(manual,degraded,snapshot))
+
+        QThreadPool.globalInstance().start(run)
+
+    def finish_sort(self, generation, batch, result, status):
+        if generation != self.icon_generation or self.desktop is None:
+            return
+        if self.capture_hidden or QGuiApplication.mouseButtons() or any(
+                panel.drag.dragging for panel in self.windows()):
+            QTimer.singleShot(300,self,lambda:self.finish_sort(generation,batch,result,status))
+            return
+        self.sort_running = False
+        manual,degraded,snapshot = status
+        if not manual and not self.controller.preferences.organizer_sort:
+            return
+        if snapshot.groups != self.state.groups or snapshot.placements != self.state.placements:
+            self.sort_requested |= manual
+            return
+        if degraded:
+            self.show_error('本地语义模型不可用，已尝试按名称和格式整理')
+        groups = dict(self.state.groups)
+        names = {name.casefold():key for key,name in groups.items()}
+        placements = dict(self.state.placements)
+        identities = dict(self.state.folder_ids)
+        panels = dict(self.state.panels)
+        created = []
+        for key,title in result.items():
+            if (key not in self.items or self.pending_sort.get(key) != batch[key]
+                    or not self.sortable(key)):
+                continue
+            if not title or title == MACHINE_NAME:
+                title = '未分类'
+            group = names.get(title.casefold())
+            if not group and title and title != MACHINE_NAME and self.controller.preferences.organizer_create:
+                identifier = UNASSIGNED if title == '未分类' and UNASSIGNED not in groups else uuid.uuid4().hex
+                panel = self.add_panel(identifier,title,1,require_space=True)
+                if panel:
+                    group = identifier
+                    groups[group] = title
+                    names[title.casefold()] = group
+                    panels[group] = self.panel_settings(panel)
+                    created.append(group)
+            if group is None and groups.get(UNASSIGNED) == '未分类':
+                group = UNASSIGNED
+            if group:
+                placements[key] = group
+                identity = desktop_folder_id(key)
+                if identity:
+                    identities[key] = identity
+        updated = replace(self.state,groups=tuple(groups.items()),placements=placements,
+                          panels=panels,folder_ids=identities)
+        if updated != self.state and not self.commit(updated,refresh=True):
+            for group in created:
+                panel = self.panels.pop(group,None)
+                if panel:
+                    panel.hide()
+                    panel.deleteLater()
+            return
+        if created and self.auto_align():
+            self.align_left()
+        for key,stamp in batch.items():
+            if self.pending_sort.get(key) == stamp:
+                self.pending_sort.pop(key)
 
     def load_icons(self, generation, keys, limit):
         try:
@@ -1919,7 +2265,9 @@ class DesktopOrganizer(QObject):
     def add_group(self, parent):
         name = self.group_name(parent)
         if name:
-            self.commit(replace(self.state, groups=(*self.state.groups, (uuid.uuid4().hex, name))), refresh=True)
+            updated = replace(self.state, groups=(*self.state.groups, (uuid.uuid4().hex, name)))
+            if self.commit(updated,refresh=True) and self.auto_align():
+                self.align_left()
 
     def rename_group(self, panel):
         name = self.group_name(panel, dict(self.state.groups)[panel.key])
@@ -1938,6 +2286,8 @@ class DesktopOrganizer(QObject):
         if self.commit(replace(self.state, groups=groups, placements=placements, panels=panels, order=order,
                                layers=layers), refresh=True):
             self.front_order = layers
+            if self.auto_align():
+                self.align_left()
 
     def change_transparency(self, panel):
         original = panel.transparency
@@ -1980,15 +2330,18 @@ class DesktopOrganizer(QObject):
         dialog.deleteLater()
 
     def group_menu(self, panel):
-        menu = QMenu(panel)
+        menu = PopupMenu(panel)
         menu.setFont(panel.font())
         create = menu.addAction('新建分区')
+        align = menu.addAction('分区靠左对齐')
         rename = menu.addAction('重命名分区')
         remove = menu.addAction('删除分区')
         transparency = menu.addAction('调整背景透明度')
         action = menu.exec(panel.menu.mapToGlobal(panel.menu.rect().bottomLeft()))
         if action is create:
             self.add_group(panel)
+        elif action is align:
+            self.align_left()
         elif action is rename:
             self.rename_group(panel)
         elif action is remove:

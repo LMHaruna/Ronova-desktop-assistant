@@ -26,13 +26,16 @@ class StartupAssetTests(unittest.TestCase):
     def test_startup_dialog_identifies_failed_asset_without_exposing_other_errors(self):
         import client_app
         with tempfile.TemporaryDirectory() as folder:
-            asset='qwen-image-3.0/cleaned/missing-portrait.png'
+            asset='../character-final/missing-portrait.png'
             for error in (SceneAssetError('界面素材缺失或校验失败：'+asset),RuntimeError('private fixture detail')):
                 with self.subTest(error=type(error).__name__), \
                         patch.object(client_app,'ROOT',Path(folder)), \
                         patch.object(sys,'argv',['client_app.py']), \
+                        patch.object(client_app.os,'chdir'), \
                         patch.object(client_app,'QApplication'), \
+                        patch.object(client_app,'load_fonts'), \
                         patch.object(client_app,'QLockFile'), \
+                        patch.object(client_app,'QLocalServer'), \
                         patch.object(client_app,'DesktopController'), \
                         patch.object(client_app,'ClientWindow',side_effect=error), \
                         patch.object(client_app.QMessageBox,'critical') as critical:
@@ -43,21 +46,17 @@ class StartupAssetTests(unittest.TestCase):
                         self.assertIn('RuntimeError',message)
                         self.assertNotIn('private fixture detail',message)
 
-    def test_portrait_inventory_and_client_manifest_agree_on_existing_files(self):
+    def test_startup_manifest_only_references_available_assets(self):
         root=Path(__file__).resolve().parents[1]
-        base=root/'design/character-final'
-        inventory=json.loads((base/'relationship-portraits.json').read_text(encoding='utf-8'))
-        manifest=json.loads((root/'design/client-assets/manifest.json').read_text(encoding='utf-8'))
-        entries={entry['name']:entry for entry in manifest['assets']}
-        self.assertEqual(len(inventory['portraits']),5)
-        for portrait in inventory['portraits']:
-            with self.subTest(stage=portrait['tier']):
-                path=(base/portrait['file']).resolve()
-                client=entries[manifest['relationship_portraits'][portrait['tier']]]
-                client_path=(root/'design/client-assets'/client['file']).resolve()
-                self.assertEqual(path,client_path)
-                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),portrait['sha256'])
-                self.assertEqual(client['sha256'],portrait['sha256'])
+        directory=root/'design/client-assets'
+        manifest=json.loads((directory/'manifest.json').read_text(encoding='utf-8'))
+        self.assertNotIn('relationship_portraits',manifest)
+        for asset in manifest['assets']:
+            with self.subTest(file=asset['file']):
+                self.assertNotIn('qwen',asset['file'].lower())
+                content=(directory/asset['file']).read_bytes()
+                self.assertEqual(len(content),asset['bytes'])
+                self.assertEqual(hashlib.sha256(content).hexdigest(),asset['sha256'])
 
 
 if __name__=='__main__':unittest.main()

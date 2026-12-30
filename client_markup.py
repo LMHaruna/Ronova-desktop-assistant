@@ -3,19 +3,20 @@ from dataclasses import dataclass, replace
 import math
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import (QColor, QConicalGradient, QFont, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath,
+from PySide6.QtGui import (QActionGroup, QColor, QConicalGradient, QFont, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath,
                            QPainterPathStroker, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QColorDialog, QFrame, QGridLayout, QInputDialog, QLabel,
-                               QMenu, QPushButton, QScrollArea, QVBoxLayout, QWidget, QWidgetAction)
+                               QPushButton, QScrollArea, QVBoxLayout, QWidget, QWidgetAction)
 
 from client_fonts import emphasis_font
 from client_shell import WindowDrag, constrain
+from client_controls import PopupMenu
 from client_theme import COLORS, themed
 from client_workspace_controls import tool_icon
 
 
 DEFAULT_COLOR = COLORS['primary']
-SHAPES = {'line': '直线', 'rect': '矩形', 'ellipse': '椭圆'}
+SHAPES = {'arrow':'箭头', 'line': '直线', 'rect': '矩形', 'ellipse': '椭圆'}
 PALETTE = (('白色','#FFFFFF'), ('灰色',COLORS['gray']), ('棕色','#92400E'), ('暗红色',DEFAULT_COLOR),
            ('橙色','#F97316'), ('琥珀色','#F59E0B'), ('绿色','#16A34A'), ('青绿色','#0D9488'),
            ('青色','#06B6D4'), ('蓝色','#2563EB'), ('靛蓝色','#4F46E5'), ('紫色','#9333EA'), ('玫红色','#DB2777'))
@@ -27,6 +28,7 @@ class Mark:
     points: tuple
     color: str = DEFAULT_COLOR
     text: str = ''
+    width: float = 1.
 
 
 def text_position(image, mark, point):
@@ -56,6 +58,12 @@ def mark_path(image, mark):
         path.moveTo(start)
         for point in points[1:]:
             path.lineTo(point)
+    if mark.tool=='arrow' and start!=end:
+        angle=math.atan2(end.y()-start.y(),end.x()-start.x())
+        length=max(9,stroke_width(image)*5*mark.width)
+        for side in (-.5,.5):
+            path.moveTo(end)
+            path.lineTo(end-QPointF(math.cos(angle+side)*length,math.sin(angle+side)*length))
     return path
 
 
@@ -105,8 +113,8 @@ def remaining_pen(mark, area, step):
 def paint_marks(painter, image, marks):
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    width = stroke_width(image)
     for mark in marks:
+        width = stroke_width(image)*mark.width
         path = mark_path(image, mark)
         outline = QPen(QColor('#FAFAFD'), width * 1.7, Qt.PenStyle.SolidLine,
                        Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
@@ -145,6 +153,7 @@ class MarkupCanvas(QWidget):
         self.tool = 'pen'
         self.color = DEFAULT_COLOR
         self.zoom = 1.
+        self.width_factor = 1.
 
     def load(self, image, marks):
         self.image = image
@@ -177,7 +186,7 @@ class MarkupCanvas(QWidget):
         painter.scale(self.zoom,self.zoom)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawImage(0,0,self.image)
-        marks = (*self.marks,Mark(self.tool,tuple(self.stroke),self.color)) if self.stroke else self.marks
+        marks = (*self.marks,Mark(self.tool,tuple(self.stroke),self.color,width=self.width_factor)) if self.stroke else self.marks
         paint_marks(painter,self.image,marks)
 
     def mousePressEvent(self, event):
@@ -229,7 +238,7 @@ class MarkupCanvas(QWidget):
                 self.remember(original)
         elif self.stroke:
             self.mouseMoveEvent(event)
-            self.commit((*self.marks,Mark(self.tool,tuple(self.stroke),self.color)))
+            self.commit((*self.marks,Mark(self.tool,tuple(self.stroke),self.color,width=self.width_factor)))
         elif self.tool == 'text':
             self.text_requested.emit(self.point(event))
 
@@ -238,6 +247,7 @@ class MarkupCanvas(QWidget):
         radius = max(8 / self.zoom, width)
         area = swept_area(self.gesture_point, point, radius)
         pen_area = swept_area(self.gesture_point, point, radius + width * .85)
+        segment_start=self.gesture_point
         self.gesture_point = point
         stroker = QPainterPathStroker()
         stroker.setWidth(width * 1.7)
@@ -245,6 +255,8 @@ class MarkupCanvas(QWidget):
         stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         remaining = []
         for mark in self.marks:
+            stroker.setWidth(width*mark.width*1.7)
+            pen_area=swept_area(segment_start,point,radius+width*mark.width*.85)
             path = mark_path(self.image, mark)
             hit = area.intersects(stroker.createStroke(path)) or (mark.tool == 'text' and area.intersects(path))
             if not hit:
@@ -293,10 +305,15 @@ class MarkupCanvas(QWidget):
 
 
 TOOL_GLYPHS = {
+    'width':'<path d="M5 6h14" stroke-width="1"/><path d="M5 12h14" stroke-width="2"/><path d="M5 18h14" stroke-width="3"/>',
     'grip': '<path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01" stroke-width="2.8"/>',
     'pointer': '<path d="m5 4 14 6-6 3-3 6z"/>',
     'pen': '<path d="M4 15c3-4 8-10 10-10 4 0-3 8-5 12-1 3 2 1 5-2 4-4 6-2 4 1-2 4 0 4 3 2"/>',
     'text': '<path d="M6 7V5h12v2M12 5v14m-3 0h6"/>',
+    'arrow':'<path d="m4 20 16-16M11 4h9v9"/>',
+    'line':'<path d="m4 20 16-16"/>',
+    'rect':'<rect x="4" y="5" width="16" height="14" rx="2"/>',
+    'ellipse':'<ellipse cx="12" cy="12" rx="9" ry="7"/>',
     'shape': '<circle cx="9" cy="9" r="5"/><rect x="10" y="10" width="10" height="10" rx="2"/>',
     'erase': '<path d="M5 18 3 16a2 2 0 0 1 0-3l9-9a2 2 0 0 1 3 0l5 5a2 2 0 0 1 0 3l-6 6a3 3 0 0 1-2 1H7a3 3 0 0 1-2-1ZM7 9l9 9"/>',
     'undo': '<path d="m8 4-5 5 5 5M3 9h10a6 6 0 0 1 0 12h-3"/>',
@@ -317,13 +334,15 @@ class MarkupEditor(QWidget):
         self.setStyleSheet(themed('''
             QWidget#markupEditor { background:$surface; border-radius:15px; }
             QLabel#markupTitle { color:$text; }
-            QFrame#markupTools { background:$surface; border:1px solid $border; border-radius:10px; }
+            QFrame#markupTools { background:$surface; border:1px solid $border; border-radius:14px; }
             QFrame#markupTools QPushButton { background:transparent; border:0; border-radius:7px; padding:0; }
             QFrame#markupTools QPushButton:hover, QFrame#markupTools QPushButton:checked { background:$selection; }
-            QFrame#markupTools QPushButton:focus { border:1px solid $gray; }
+            QFrame#markupTools QPushButton:focus { border:1px solid $focus; }
+            QFrame#markupTools QPushButton:checked { border:1px solid $muted; }
+            QFrame#markupTools QPushButton:disabled { background:transparent; }
             QFrame#markupTools QPushButton::menu-indicator { image:none; width:0; }
-            QFrame#markupTools QPushButton#markupDone { background:$primary; }
-            QFrame#markupTools QPushButton#markupDone:hover { background:$primaryHover; }
+            QFrame#markupTools QPushButton#markupDone { background:$action; }
+            QFrame#markupTools QPushButton#markupDone:hover { background:$actionHover; }
             QWidget#markupDivider { background:$border; }
             QScrollArea { background:$background; border:0; border-radius:8px; }
             QMenu { background:$surface; color:$text; border:1px solid $border; }
@@ -334,6 +353,7 @@ class MarkupEditor(QWidget):
         self.canvas.changed.connect(self.sync_tools)
         self.canvas.text_requested.connect(self.add_text)
         self.tools = {}
+        self.icon_controls = {}
         self.bar_moved = False
         outer = QVBoxLayout(self); outer.setContentsMargins(12,10,12,10); outer.setSpacing(8)
         title = self.title = QLabel('标记截图'); title.setObjectName('markupTitle')
@@ -365,7 +385,8 @@ class MarkupEditor(QWidget):
             control.setFixedSize(34,34); control.setIconSize(QSize(20,20))
             control.setAccessibleName(label); control.setToolTip(label)
             if glyph:
-                color = '#FFFFFF' if glyph == 'done' else COLORS['muted']
+                self.icon_controls[control]=glyph
+                color = '#FFFFFF' if glyph == 'done' else COLORS['text']
                 control.setIcon(tool_icon(TOOL_GLYPHS[glyph], color))
             if action: control.clicked.connect(action)
             add(control)
@@ -388,15 +409,24 @@ class MarkupEditor(QWidget):
         mode('text','文字标记')
         self.shape_button = button('shape','形状 · 直线、矩形、椭圆')
         self.shape_button.setCheckable(True)
-        self.shape_menu = QMenu(self.shape_button)
+        self.shape_menu = PopupMenu(self.shape_button)
         for name, label in SHAPES.items():
             self.shape_menu.addAction(label, lambda checked=False, selected=name: self.select_tool(selected))
         self.shape_button.setMenu(self.shape_menu)
         self.color_button = button(None,'标记颜色')
         self.color_button.setMenu(self.build_palette())
         self.set_color(DEFAULT_COLOR)
+        self.width_button=button('width','画笔粗细')
+        self.width_menu=PopupMenu(self.width_button)
+        widths=QActionGroup(self.width_menu); widths.setExclusive(True)
+        for label,factor in (('细',.65),('标准',1.),('粗',2.5)):
+            action=self.width_menu.addAction(label)
+            action.setCheckable(True); action.setChecked(factor==1.)
+            widths.addAction(action)
+            action.triggered.connect(lambda checked=False,value=factor,title=label:self.set_width(value,title))
+        self.width_button.setMenu(self.width_menu)
         mode('erase','橡皮擦 · 按住拖动擦除笔迹')
-        erase_menu = QMenu(self.tools['erase'])
+        erase_menu = PopupMenu(self.tools['erase'])
         erase_menu.addAction('清除全部标记', lambda: self.canvas.commit(()) if self.canvas.marks else None)
         self.tools['erase'].setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tools['erase'].customContextMenuRequested.connect(lambda pos: erase_menu.exec(self.tools['erase'].mapToGlobal(pos)))
@@ -409,9 +439,19 @@ class MarkupEditor(QWidget):
         done.setObjectName('markupDone')
         return bar
 
+    def set_width(self,value,label):
+        self.canvas.width_factor=value
+        self.width_button.setToolTip('画笔粗细 · '+label)
+        self.width_button.setAccessibleName('画笔粗细 · '+label)
+
+    def refresh_theme_icons(self):
+        for control,glyph in self.icon_controls.items():
+            color='#FFFFFF' if glyph=='done' else COLORS['text']
+            control.setIcon(tool_icon(TOOL_GLYPHS[glyph],color))
+        self.color_button.setIcon(self.swatch(self.canvas.color))
+
     def build_palette(self):
-        menu = QMenu(self.color_button)
-        menu.setStyleSheet(themed('QMenu { background:$surface; border:1px solid $border; padding:2px; }'))
+        menu = PopupMenu(self.color_button)
         panel = QWidget()
         panel.setStyleSheet(themed('''
             QPushButton { background:transparent; border:2px solid transparent; border-radius:16px; padding:0; }
@@ -489,6 +529,11 @@ class MarkupEditor(QWidget):
         self.canvas.setCursor(Qt.CursorShape.ArrowCursor if tool == 'pointer' else Qt.CursorShape.CrossCursor)
         for name, button in self.tools.items(): button.setChecked(name==tool)
         self.shape_button.setChecked(tool in SHAPES)
+        self.icon_controls[self.shape_button]=tool if tool in SHAPES else 'shape'
+        label='形状 · '+SHAPES[tool] if tool in SHAPES else '形状 · 箭头、直线、矩形、椭圆'
+        self.shape_button.setToolTip(label)
+        self.shape_button.setAccessibleName(label)
+        self.refresh_theme_icons()
 
     def sync_tools(self):
         self.undo_button.setEnabled(bool(self.canvas.undo_stack))

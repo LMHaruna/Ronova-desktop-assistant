@@ -13,7 +13,8 @@ BASE_URL = "https://maas.qianwenaiapi.com/compatible-mode/v1"
 CHAT_COMPLETION_URL = f"{BASE_URL}/chat/completions"
 MODEL = "qwen3.8-flash"
 MAX_MODEL = 'qwen3.8-max'
-VISION_MODELS = (MODEL, MAX_MODEL)
+QWEN4_MAX = 'qwen4-max'
+VISION_MODELS = (MODEL, MAX_MODEL, QWEN4_MAX)
 IMAGE_LIMIT = 10 * 1024 * 1024
 
 
@@ -50,6 +51,7 @@ class ChatConfig:
     url: str = CHAT_COMPLETION_URL
     api_key: str | None = field(default=None, repr=False)
     provider: str = 'custom'
+    reasoning_effort: str = 'none'
 
     def endpoint(self):
         if not isinstance(self.model,str) or not self.model or len(self.model)>200 or any(c.isspace() for c in self.model):
@@ -71,10 +73,17 @@ class ChatConfig:
 
     def generation_options(self, max_tokens):
         if self.provider=='openai': return {'max_completion_tokens':max_tokens,'reasoning_effort':'none'}
+        if self.provider=='custom' and self.model in (MODEL, MAX_MODEL, QWEN4_MAX):
+            if self.reasoning_effort != 'none': max_tokens = max(max_tokens,16384)
+            options = {'max_completion_tokens' if self.model==QWEN4_MAX else 'max_tokens':max_tokens,
+                       'enable_thinking':self.reasoning_effort != 'none'}
+            if self.reasoning_effort != 'none': options['reasoning_effort'] = self.reasoning_effort
+            return options
         options = {'max_tokens':max_tokens}
-        if self.provider=='deepseek': options['thinking'] = {'type':'disabled'}
-        elif self.provider=='custom' and self.model in (MODEL, MAX_MODEL):
-            options['enable_thinking'] = False
+        if self.provider=='deepseek':
+            if self.reasoning_effort != 'none': options['max_tokens'] = max(max_tokens,16384)
+            options['thinking'] = {'type':'disabled' if self.reasoning_effort == 'none' else 'enabled'}
+            if self.reasoning_effort != 'none': options['reasoning_effort'] = self.reasoning_effort
         return options
 
     def validate(self):

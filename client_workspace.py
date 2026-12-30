@@ -1,4 +1,5 @@
 """Project chats and screenshot drafts, separate from companionship."""
+from client_motion import start_motion
 from dataclasses import dataclass, field
 from functools import cached_property
 from hashlib import sha256
@@ -7,27 +8,28 @@ import json
 from pathlib import Path
 import uuid
 
-from PySide6.QtCore import (QByteArray, QBuffer, QEasingCurve, QIODevice, QRectF, QSignalBlocker, QSize,
-                            QStandardPaths, Qt, QTimer, QUrl, Signal, QVariantAnimation)
-from PySide6.QtGui import QBrush, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut, QTransform
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QInputDialog,
+from PySide6.QtCore import (QByteArray, QBuffer, QEasingCurve, QEvent, QFile, QIODevice, QPoint, QPointF, QRectF, QSignalBlocker, QSize,
+                            Qt, QTimer, Signal, QVariantAnimation)
+from PySide6.QtGui import QBrush, QColor, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor, QTransform
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
                                QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit,
-                               QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QStyle,
-                               QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QPushButton, QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QStyle, QStyleOptionButton,
+                               QToolButton, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from chat_client import ChatError, IMAGE_LIMIT
-from client_fonts import code_font, emphasis_font
+from client_fonts import code_font, emphasis_font, scaled_size
 from client_markup import MarkupEditor, marked_image
 from client_panels import ChatInput, SendButton
 from client_shell import CloseButton
+from client_controls import compact_scroll
 from client_theme import COLORS, LIGHT_COLORS, themed
 from client_tool_library import discover_library
-from client_workspace_controls import (CodexQuota, ContextButton, LibrarySection, MenuButton, ModelPicker, PermissionPicker,
+from client_workspace_controls import (CodexQuota, ContextButton, DockDeleteGlass, DockPicker, LibrarySection, MenuButton, ModelPicker, PermissionPicker,
                                        PicturePreview, ProjectSidebar, WorkspaceTree, mount_panel, sidebar_colors,
                                        tinted_svg_icon, tool_icon, usage_percent)
 from client_workspace_history import WorkspaceHistory
-from client_workspace_preview import WorkspacePreview
+from client_workspace_preview import WorkspacePreview, open_artifact, project_file
 from client_workspace_voice import WorkspaceVoiceBusy
 
 
@@ -66,12 +68,17 @@ class Picture:
 
 
 @dataclass(eq=False)
-class WorkspaceTurn:
+class WorkspaceMessage:
     question: str
     pictures: tuple[Picture, ...] = ()
+
+
+@dataclass(eq=False)
+class WorkspaceTurn(WorkspaceMessage):
     state: str = 'pending'
     items: dict = field(default_factory=dict)
     codex_id: str | None = None
+    supplements: list[WorkspaceMessage] = field(default_factory=list)
 
 
 @dataclass(eq=False)
@@ -81,6 +88,7 @@ class WorkspaceChat:
     draft: str = ''
     pictures: tuple[Picture, ...] = ()
     request: 'CodexRun | None' = None
+    steering: bool = False
     failed_turn: WorkspaceTurn | None = None
     alert: str = ''
     thread_id: str | None = None
@@ -89,6 +97,7 @@ class WorkspaceChat:
     deleting: bool = False
     server_deleted: bool = False
     delete_files: set[Path] = field(default_factory=set)
+    delete_artifacts: set[Path] = field(default_factory=set)
     renaming: bool = False
     pending_name: str = ''
     compacting: bool = False
@@ -98,6 +107,7 @@ class WorkspaceChat:
     effort: str | None = None
     plan_mode: bool = False
     codex_used_plan_mode: bool = False
+    task_finished: bool = False
 
 
 @dataclass(eq=False)
@@ -118,8 +128,36 @@ class CodexRun:
 class WorkspaceInput(ChatInput):
     pasted_image = Signal(QImage)
 
+    def __init__(self):
+        super().__init__()
+        self.voice_preparation = ''
+        self.supplementing = False
+        self.textChanged.connect(self.fit_content)
+        self.document().documentLayout().documentSizeChanged.connect(self.fit_content)
+
+    def fit_content(self, *_):
+        lines = self.document().documentLayout().documentSize().height()
+        height = max(32,min(180,round(lines * self.fontMetrics().lineSpacing()) + 10))
+        self.setFixedHeight(height)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if height >= 180
+                                        else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_content()
+
+
     def set_voice_preparation(self, text):
-        self.empty_placeholder = text or '和若娜瓦一起工作…'
+        self.voice_preparation = text
+        self.refresh_workspace_placeholder()
+
+    def set_supplementing(self, active):
+        self.supplementing = active
+        self.refresh_workspace_placeholder()
+
+    def refresh_workspace_placeholder(self):
+        self.empty_placeholder = self.voice_preparation or (
+            '补充当前任务的要求…' if self.supplementing else '和若娜瓦一起工作…')
         self.update_placeholder()
 
     def canInsertFromMimeData(self, source):
@@ -159,9 +197,10 @@ class ProjectDialog(QDialog):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(20, 17, 20, 17)
         layout.setSpacing(10)
-        heading = QLabel(title)
-        heading.setFont(emphasis_font())
-        layout.addWidget(heading)
+        self.heading = QLabel(title)
+        self.heading.setTextFormat(Qt.TextFormat.PlainText)
+        self.heading.setFont(emphasis_font())
+        layout.addWidget(self.heading)
         self.body = QVBoxLayout()
         self.body.setSpacing(6)
         layout.addLayout(self.body)
@@ -174,15 +213,119 @@ class ProjectDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class CodexCheckBox(QCheckBox):
+    def __init__(self, label, *, multiple):
+        super().__init__(label)
+        self.multiple = multiple
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        rect = QRectF(self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        checked = self.isChecked()
+        painter.setBrush(QColor(COLORS['primary'] if checked else COLORS['surface']))
+        painter.setPen(QColor(COLORS['primary'] if checked else COLORS['gray']))
+        indicator = rect.adjusted(.5,.5,-.5,-.5)
+        if self.multiple:
+            painter.drawRoundedRect(indicator, 3, 3)
+        else:
+            painter.drawEllipse(indicator)
+        if checked:
+            x, y = rect.center().x(), rect.center().y()
+            if self.multiple:
+                painter.setPen(QPen(QColor('white'), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawPolyline([QPointF(x-3,y), QPointF(x-1,y+2), QPointF(x+3,y-2)])
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor('white'))
+                painter.drawEllipse(QPointF(x,y), 2.5, 2.5)
+
+
+class CodexQuestionChoices(QWidget):
+    changed = Signal()
+
+    def __init__(self, question):
+        super().__init__()
+        self.setObjectName('codexQuestionChoices')
+        self.group = QButtonGroup(self)
+        multiple = question.get('multiSelect') is True
+        self.group.setExclusive(not multiple)
+        self.options = []
+        self.other = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(5)
+        for option in question['options']:
+            label = option['label']
+            check = CodexCheckBox(label.replace('&','&&'), multiple=multiple)
+            check.setToolTip(label)
+            self.group.addButton(check)
+            self.options.append((check, label))
+            layout.addWidget(check)
+            if description := option.get('description'):
+                hint = QLabel(description)
+                hint.setObjectName('codexOptionDescription')
+                hint.setTextFormat(Qt.TextFormat.PlainText)
+                hint.setWordWrap(True)
+                hint.setContentsMargins(23, 0, 0, 3)
+                check.setAccessibleDescription(description)
+                layout.addWidget(hint)
+        if question.get('isOther'):
+            self.other = CodexCheckBox('其他', multiple=multiple)
+            self.group.addButton(self.other)
+            layout.addWidget(self.other)
+            self.other_text = QLineEdit(placeholderText='输入其他答案')
+            self.other_text.setAccessibleName('其他答案')
+            self.other_text.setEnabled(False)
+            if question.get('isSecret'):
+                self.other_text.setEchoMode(QLineEdit.EchoMode.Password)
+            self.other.toggled.connect(self.other_text.setEnabled)
+            self.other_text.textChanged.connect(lambda _: self.changed.emit())
+            layout.addWidget(self.other_text)
+        self.group.buttonToggled.connect(lambda *_: self.changed.emit())
+
+    def answers(self):
+        answers = [label for button, label in self.options if button.isChecked()]
+        if self.other and self.other.isChecked():
+            text = self.other_text.text().strip()
+            if not text:
+                return []
+            answers.append(text)
+        return answers
+
+
 class WorkspaceBackdrop(QWidget):
     def __init__(self, avatar):
         super().__init__()
         self.avatar = avatar
+        self.opacity = .10
+        self.welcome = True
+        self.fade = QVariantAnimation(self,duration=220)
+        self.fade.valueChanged.connect(self.set_opacity)
+
+    def set_opacity(self, value):
+        self.opacity = value
+        self.update()
+
+    def set_state(self, preference, typing, occupied, preview):
+        self.welcome = not occupied and not preview
+        visible = preference == 'always' or (preference == 'auto' and not occupied and not preview)
+        target = (.035 if typing else .10) if visible else 0.
+        if target == self.fade.endValue():
+            return
+        self.fade.stop()
+        self.fade.setStartValue(self.opacity)
+        self.fade.setEndValue(target)
+        start_motion(self.fade)
+
 
     def paintEvent(self, event):
         if self.avatar.isNull():
             return
-        size = min(self.width(), self.height())
+        size = min(280, self.width()*.62, self.height()*.72)
         target = QRectF((self.width()-size)/2, (self.height()-size)/2, size, size)
         source = self.avatar.deviceIndependentSize()
         artwork = QBrush(self.avatar)
@@ -191,10 +334,18 @@ class WorkspaceBackdrop(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.setOpacity(.06)
+        painter.setOpacity(self.opacity)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(artwork)
         painter.drawEllipse(target)
+        if self.welcome and self.opacity > .001:
+            font = self.font()
+            font.setPixelSize(scaled_size(18))
+            painter.setFont(font)
+            painter.setOpacity(min(1.,self.opacity/.10)*.7)
+            painter.setPen(QColor(COLORS['muted']))
+            painter.drawText(QRectF(0,min(self.height()-34,target.bottom()+12),self.width(),34),
+                             Qt.AlignmentFlag.AlignCenter,'和若娜瓦一起工作')
 
 
 class WorkspacePane(QWidget):
@@ -211,7 +362,13 @@ class WorkspacePane(QWidget):
         self.deleted_threads = set()
         self.projects = {}
         self.project_preferences = self.codex.home/'ronova-projects.json'
-        self.project_names, self.unassigned_hidden = self.load_project_preferences()
+        try:
+            self.artwork_preference = json.loads(self.project_preferences.read_text(encoding='utf-8')).get('artwork','auto')
+        except (OSError, ValueError, AttributeError):
+            self.artwork_preference = 'auto'
+        if self.artwork_preference not in ('auto','always','hidden'):
+            self.artwork_preference = 'auto'
+        self.project_names, self.unassigned_hidden, self.project_order, self.chat_order = self.load_project_preferences()
         self.deleting_project = None
         self.chats = {}
         self.active_chat = None
@@ -224,7 +381,6 @@ class WorkspacePane(QWidget):
         self.screenshot_icon_path = Path(screenshot_icon)
         icons = self.icon_dir = self.screenshot_icon_path.parent
         self.folder_icon = QIcon(str(icons/'folder.svg'))
-        self.more_icon = tool_icon('<path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="2.7"/>',LIGHT_COLORS['muted'])
         self.rename_icon = tool_icon('<path d="m4 15 11-11 5 5L9 20H4v-5zm9-9 5 5"/>',COLORS['muted'])
         self.delete_icon = tool_icon('<path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>',COLORS['primary'])
         self.approval_icons = {
@@ -247,7 +403,7 @@ class WorkspacePane(QWidget):
             QPlainTextEdit, QTextBrowser { selection-background-color:$selection; selection-color:$text; }
             QMenu { background:$surface; color:$text; border:1px solid $border; }
             QMenu::item:selected { background:$selection; }
-            QFrame#workSidebar { background:$background; border:1px solid $border; border-radius:WORK_RADIUSpx; }
+            QFrame#workSidebar { background:$sidebar; border:0; border-radius:0; }
             QFrame#workSidebar[folderDropActive="true"] { background:$selection; border-color:$gray; }
             QFrame#workLibrary { background:$surface; border:1px solid $border; border-radius:12px; }
             QPushButton#workLibraryHeader { background:transparent; text-align:left; padding:5px 9px; }
@@ -258,7 +414,7 @@ class WorkspacePane(QWidget):
             QTreeWidget::item { color:$text; min-height:30px; padding:2px 5px; }
             QTreeWidget::item:selected { background:transparent; color:$text; }
             QLabel#workSection { color:$muted; font-size:12px; }
-            QLabel#workChatTitle { font-size:16px; }
+            QLabel#workChatTitle { font-size:14px; padding:0 8px; }
             QLabel#workHint { color:$muted; font-size:12px; }
             QFrame#workCodexCard { background:$background; border:1px solid $border; border-radius:12px; }
             QFrame#workAlert { background:$alertBackground; border:1px solid $alertBorder; border-radius:12px; }
@@ -268,11 +424,13 @@ class WorkspacePane(QWidget):
             QFrame#workUserBubble { background:$elevated; border-radius:16px; }
             QFrame#workUserBubble QTextBrowser { color:$text; }
             QToolButton { background:transparent; padding:5px 7px; border:0; border-radius:8px; }
-            QToolButton:hover { background:$selection; }
+            QToolButton:hover, QToolButton:focus { background:$hover; }
+            QToolButton:pressed { background:$pressed; }
             QToolButton:disabled { color:$disabled; }
             QToolButton::menu-indicator { width:0; }
             QFrame#workDockContext { background:$background; border:1px solid $border; border-radius:10px; }
             QFrame#workDockContext QToolButton { padding:5px 7px; text-align:left; }
+            QFrame#workDockContext QToolButton#workSwipeDelete { background:transparent; padding:0; }
             QFrame#workDockContext QToolButton:hover, QFrame#workDockContext QToolButton:focus {
                 background:$selection; }
             QToolButton#workAddAction::menu-indicator { image:none; width:0; }
@@ -295,9 +453,9 @@ class WorkspacePane(QWidget):
                 background:$elevated; border-radius:7px; }
             QListWidget#workModelList { background:transparent; color:$text; border:0; outline:0; }
             QListWidget#workModelList::item { padding:0 9px; border-radius:8px; }
+            QListWidget#workModelList::item:hover {background:$hover;}
             QListWidget#workModelList::item:hover, QListWidget#workModelList::item:selected {
                 background:$selection; color:$text; }
-            QToolButton#workChatMenu { padding:2px 0 0; }
             QToolButton#workTrace { color:$muted; padding:5px 8px; }
             QPlainTextEdit#workTraceDetail { background:$background; border:1px solid $border;
                 border-radius:10px; padding:8px; }
@@ -306,11 +464,12 @@ class WorkspacePane(QWidget):
                 placeholder-text-color:$muted; }
             QScrollArea#workAttachment { background:$background; border:0; border-radius:12px; }
             QWidget#workAttachmentBody { background:transparent; }
-            QScrollArea#workAttachment QScrollBar:horizontal { height:7px; background:transparent; margin:0 7px; }
+            QScrollArea#workAttachment QScrollBar:horizontal { height:6px; background:transparent; margin:0 7px; }
             QScrollArea#workAttachment QScrollBar::handle:horizontal { background:$disabled; border-radius:3px; min-width:24px; }
             QScrollArea#workAttachment QScrollBar::add-line, QScrollArea#workAttachment QScrollBar::sub-line { width:0; }
             QPushButton { background:$elevated; border:0; border-radius:9px; padding:6px 10px; }
-            QPushButton:hover { background:$selection; }
+            QPushButton:hover, QPushButton:focus { background:$selection; }
+            QPushButton:pressed { background:$pressed; }
             QPushButton#workNewChat { background:$surface; text-align:left; }
             QPushButton#workNewChat:hover { background:$selection; }
             QToolButton#workAddAction, QPushButton#workCapture { background:transparent; padding:0; border-radius:9px; }
@@ -329,34 +488,41 @@ class WorkspacePane(QWidget):
             QPushButton#workRemoveImage { background:rgba(48,43,45,213);
                 border:0; border-radius:9px; padding:0; }
             QPushButton#workRemoveImage:hover { background:$primary; }
+            QPushButton#workAllow {background:$action;color:white;}
+            QPushButton#workAllow:hover,QPushButton#workAllow:focus {background:$actionHover;}
+            QPushButton#workAllow:disabled {background:$border;color:$disabled;}
             QPushButton#workStop { background:$primary; border-radius:17px; padding:0; }
             QWidget#workQuota { border-top:1px solid $border; }
-            QFrame#workPreview { background:$surface; border:1px solid $border; border-radius:12px; }
-            QSplitter#workSplit::handle { background:$border; border-radius:2px; }
             QLabel#workQuotaTitle { color:$muted; font-size:12px; }
             QLabel#workQuotaValue { color:$text; font-size:12px; }
             QProgressBar#workQuotaBar { background:$border; border:0; border-radius:3px; }
             QProgressBar#workQuotaBar::chunk { background:$primary; border-radius:3px; }
+            QToolButton#workSwipeDelete { background:transparent; border:0; padding:0; }
         ''').replace('WORK_RADIUS',str(self.INNER_CORNER_RADIUS)))
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0,0,0,0)
-        outer.setSpacing(18)
+        outer.setSpacing(12)
         self.sidebar = self.build_sidebar()
         outer.addWidget(self.sidebar)
-        self.split = QSplitter(Qt.Orientation.Vertical)
+        self.split = QSplitter(Qt.Orientation.Horizontal)
         self.split.setObjectName('workSplit')
+        self.split.setHandleWidth(7)
         self.split.setChildrenCollapsible(False)
-        outer.addWidget(self.split,1)
+        self.dock_content = QVBoxLayout()
+        self.dock_content.setSpacing(5)
+        self.dock_content.addWidget(self.split, 1)
+        outer.addLayout(self.dock_content, 1)
         self.pages = QStackedWidget()
         self.split.addWidget(self.pages)
         self.preview = WorkspacePreview()
         self.split.addWidget(self.preview)
+        self.split.handle(1).setCursor(Qt.CursorShape.SplitHCursor)
+        self.split.setStyleSheet(themed('QSplitter::handle {background:transparent;} QSplitter::handle:hover {background:$border;}'))
         self.preview.edit_requested.connect(self.edit_preview)
-        self.preview_split_ratio = .5
+        self.preview.content_changed.connect(self.update_preview_visibility)
         self.preview_motion = QVariantAnimation(self,startValue=0.,endValue=1.,duration=250)
         self.preview_motion.setEasingCurve(QEasingCurve.Type.OutCubic)
         self.preview_motion.valueChanged.connect(self.resize_preview)
-        self.split.splitterMoved.connect(self.remember_preview_split)
         self.split.setStretchFactor(0,1)
         self.split.setStretchFactor(1,1)
         self.preview.hide()
@@ -370,12 +536,34 @@ class WorkspacePane(QWidget):
         context = QVBoxLayout(self.dock_context)
         context.setContentsMargins(4,3,4,3)
         context.setSpacing(1)
-        self.project_picker = MenuButton('workProjectPicker','切换项目',self.docked_project_menu)
-        self.chat_picker = MenuButton('workChatPicker','切换对话',self.docked_chat_menu)
+        self.project_picker = DockPicker('workProjectPicker','切换项目',self.docked_project_menu)
+        self.chat_picker = DockPicker('workChatPicker','切换对话',self.docked_chat_menu)
+        self.context_top = QHBoxLayout()
+        self.context_top.setContentsMargins(0,0,0,0)
+        context.addLayout(self.context_top)
         for picker in (self.project_picker,self.chat_picker):
             picker.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             picker.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
-            context.addWidget(picker)
+            if picker is self.project_picker:
+                self.context_top.addWidget(picker,1)
+            else:
+                context.addWidget(picker)
+            picker.rename_requested.connect(lambda picker=picker: self.rename_dock_item(picker))
+            picker.drag_started.connect(lambda picker=picker: self.begin_dock_drag(picker))
+            picker.drag_moved.connect(self.move_dock_drag)
+            picker.drag_finished.connect(self.finish_dock_drag)
+            picker.drag_cancelled.connect(self.clear_dock_drag)
+        self.dock_drag_item = None
+        self.dock_drag_source = None
+        self.dock_delete_glass = DockDeleteGlass(self.dock_context,corner_radius=10)
+        self.dock_drag_preview = QLabel(self.dock_context)
+        self.dock_trash = QToolButton(self.dock_context)
+        self.dock_trash.setObjectName('workSwipeDelete')
+        self.dock_trash.setAccessibleName('拖到此处删除')
+        self.dock_trash.setFixedSize(28,26)
+        for overlay in (self.dock_drag_preview,self.dock_trash):
+            overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            overlay.hide()
         body.addWidget(self.dock_context)
         self.dock_context.hide()
 
@@ -383,14 +571,24 @@ class WorkspacePane(QWidget):
         self.chat_title.setObjectName('workChatTitle')
         self.chat_title.setTextFormat(Qt.TextFormat.PlainText)
         self.chat_title.setFont(emphasis_font())
-        self.chat_title.setWordWrap(True)
-        body.addWidget(self.chat_title)
+        self.chat_title.setWordWrap(False)
+        self.chat_title.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
+        self.chat_title.setFixedHeight(34)
+        self.navigation = QWidget()
+        navigation = QHBoxLayout(self.navigation)
+        navigation.setContentsMargins(0,0,0,0)
+        navigation.addWidget(self.chat_title,1)
+        self.more = MenuButton('workMore','对话与界面选项',self.workspace_menu)
+        self.more.setText('···')
+        self.more.setFixedSize(30,30)
+        navigation.addWidget(self.more)
+        body.addWidget(self.navigation)
 
         self.account_banner = QFrame()
         self.account_banner.setObjectName('workCodexCard')
         account_row = QHBoxLayout(self.account_banner)
-        account_row.setContentsMargins(9,6,9,6)
-        self.account_text = QLabel()
+        account_row.setContentsMargins(8,3,8,3)
+        self.account_text = QLabel(); self.account_text.setObjectName("workHint")
         self.account_text.setWordWrap(True)
         self.account_text.setTextFormat(Qt.TextFormat.PlainText)
         account_row.addWidget(self.account_text,1)
@@ -411,12 +609,17 @@ class WorkspacePane(QWidget):
         dismiss.setAccessibleName('关闭提示'); dismiss.clicked.connect(self.dismiss_alert)
         alert_row.addWidget(dismiss); body.addWidget(self.alert); self.alert.hide()
 
-        backdrop = WorkspaceBackdrop(avatar)
+        self.backdrop = backdrop = WorkspaceBackdrop(avatar)
         conversation = QVBoxLayout(backdrop)
         conversation.setContentsMargins(0,0,0,0)
         self.history = WorkspaceHistory(self.add_picture, reply_icons if voice is not None else None)
         self.history.play_requested.connect(self.play_reply)
         self.history.preview_requested.connect(self.open_reply_preview)
+        self.history.file_hovered.connect(self.show_file_actions)
+        self.history.file_activated.connect(self.open_file_preview)
+        self.history.edit_requested.connect(self.edit_sent_message)
+        self.history.rerun_requested.connect(self.regenerate_reply)
+        self.history.file_popup.open_requested.connect(self.open_file_action)
         conversation.addWidget(self.history)
         body.addWidget(backdrop,1)
 
@@ -430,6 +633,7 @@ class WorkspacePane(QWidget):
         self.approval_title.setWordWrap(True)
         approval_layout.addWidget(self.approval_title)
         self.approval_detail = QPlainTextEdit(readOnly=True)
+        self.approval_detail.setObjectName('workApprovalDetail')
         self.approval_detail.setFont(code_font())
         self.approval_detail.setProperty('_ronova_code_font', True)
         self.approval_detail.setAccessibleName('Codex 请求审批的操作与目录')
@@ -440,6 +644,7 @@ class WorkspacePane(QWidget):
         self.reject = QPushButton('拒绝')
         self.reject.clicked.connect(lambda: self.answer_approval(False))
         self.allow = QPushButton('允许本次')
+        self.allow.setObjectName('workAllow')
         self.allow.clicked.connect(lambda: self.answer_approval(True))
         actions.addWidget(self.reject)
         actions.addWidget(self.allow)
@@ -456,6 +661,7 @@ class WorkspacePane(QWidget):
 
         self.attachment = QScrollArea(); self.attachment.setObjectName('workAttachment')
         self.attachment.setWidgetResizable(True)
+        compact_scroll(self.attachment,horizontal=True)
         self.attachment.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         attachment_body = QWidget(); attachment_body.setObjectName('workAttachmentBody')
         self.attachment_row = QHBoxLayout(attachment_body)
@@ -467,11 +673,12 @@ class WorkspacePane(QWidget):
         self.input = WorkspaceInput()
         self.input.setObjectName('workInput')
         self.input.set_voice_preparation('')
-        self.input.setFixedHeight(61)
+        self.input.fit_content()
         self.input.setTabChangesFocus(True)
         self.input.setAccessibleName('工作区问题'); self.input.send_requested.connect(self.submit)
         self.input.pasted_image.connect(self.attach_image); self.input.textChanged.connect(self.refresh_controls)
         compose.addWidget(self.input)
+        self.input.installEventFilter(self)
 
         controls = self.composer_controls = QHBoxLayout(); compose.addLayout(controls)
         self.floating_control_spacing = controls.spacing()
@@ -534,6 +741,9 @@ class WorkspacePane(QWidget):
             self.voice.listening_changed.connect(self.dictation_changed)
             self.voice.playback_changed.connect(self.reply_playback_changed)
 
+        self.busy_phase = False
+        self.busy_timer = QTimer(self,interval=600)
+        self.busy_timer.timeout.connect(self.animate_busy_chats)
         self.redraw = QTimer(self,singleShot=True,interval=45); self.redraw.timeout.connect(self.render_history)
         if not self.unassigned_hidden:
             project = self.add_project(None,select=False)
@@ -556,10 +766,29 @@ class WorkspacePane(QWidget):
             self.load_codex_threads()
             self.codex_account_changed()
 
+    def eventFilter(self, watched, event):
+        if watched is getattr(self,'input',None) and event.type() in (QEvent.Type.FocusIn,QEvent.Type.FocusOut):
+            self.composer.setProperty('editing',event.type() == QEvent.Type.FocusIn)
+            self.composer.style().unpolish(self.composer)
+            self.composer.style().polish(self.composer)
+        return super().eventFilter(watched,event)
+
     def set_docked(self, docked):
         self.docked = docked
+        self.split.setOrientation(Qt.Orientation.Vertical if docked else Qt.Orientation.Horizontal)
+        if self.preview.has_content():
+            self.preview_motion.stop()
+            self.resize_preview(1.)
         self.sidebar.setVisible(not docked)
         self.dock_context.setVisible(docked)
+        self.navigation.setVisible(not docked)
+        (self.context_top if docked else self.navigation.layout()).addWidget(self.more)
+        if docked:
+            self.dock_content.addWidget(self.quota)
+        else:
+            self.sidebar.layout().addWidget(self.quota)
+        self.quota.set_compact(docked)
+        self.quota.show()
         self.refresh_project_picker()
         style = Qt.ToolButtonStyle.ToolButtonIconOnly if docked else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
         for button in (self.permission_button,self.model_button):
@@ -572,7 +801,7 @@ class WorkspacePane(QWidget):
                 button.setMaximumWidth(16777215)
         self.model_button.setIcon(self.dock_model_icon() if docked else QIcon())
         self.composer_controls.setSpacing(2 if docked else self.floating_control_spacing)
-        self.input.setFixedHeight(49 if docked else 61)
+        self.input.fit_content()
         if not docked:
             self.arrange_docked_controls(False)
         self.sync_library_refresh()
@@ -594,10 +823,17 @@ class WorkspacePane(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.docked:
+        if hasattr(self,"chat_title"):
             self.refresh_project_picker()
 
     def refresh_project_picker(self):
+        project = self.current_project()
+        chat = self.active_chat
+        if project is not None and chat is not None:
+            title = project.text(0) + '  /  ' + (chat.item.toolTip(0) or chat.item.text(0))
+            self.chat_title.setText(self.chat_title.fontMetrics().elidedText(title,Qt.TextElideMode.ElideRight,
+                                    max(40,self.chat.width()-50)))
+            self.chat_title.setToolTip(title)
         self.chat_title.setVisible(not self.docked)
         if not self.docked:
             return
@@ -612,12 +848,13 @@ class WorkspacePane(QWidget):
             metrics = picker.fontMetrics()
             arrow = '  ▾'
             available = max(0,self.width()-26-metrics.horizontalAdvance(arrow))
-            picker.setText(metrics.elidedText(title,Qt.TextElideMode.ElideRight,available).replace('&','&&') + arrow)
+            picker.setText(metrics.elidedText(title,Qt.TextElideMode.ElideRight,available).replace('&','&&'))
             picker.setToolTip(title)
 
     def docked_project_menu(self, menu):
         current = self.current_project()
-        for project in self.projects.values():
+        for index in range(self.tree.topLevelItemCount()):
+            project = self.tree.topLevelItem(index)
             action = menu.addAction(self.folder_icon,project.text(0).replace('&','&&'))
             action.setCheckable(True)
             action.setChecked(project is current)
@@ -628,17 +865,77 @@ class WorkspacePane(QWidget):
         if current is not None:
             self.project_menu(menu.addMenu('管理当前项目'),current)
 
+    def dock_picker_item(self, picker):
+        if picker is self.project_picker:
+            return self.current_project()
+        return self.active_chat.item if self.active_chat is not None else None
+
+    def rename_dock_item(self, picker):
+        item = self.dock_picker_item(picker)
+        if item is not None:
+            self.rename_sidebar_item(item,0)
+
+    def begin_dock_drag(self, picker):
+        item = self.dock_picker_item(picker)
+        if item is None or not self.can_delete_sidebar_item(item):
+            return
+        self.dock_drag_item = item
+        self.dock_drag_source = picker
+        pixmap = picker.grab()
+        self.dock_delete_glass.prepare(refresh=True)
+        self.dock_drag_preview.setPixmap(pixmap)
+        self.dock_drag_preview.resize(pixmap.deviceIndependentSize().toSize())
+        self.dock_drag_preview.move(picker.pos())
+        self.dock_drag_preview.show()
+        picker.preview_active = True
+        picker.update()
+        self.dock_trash.setIcon(tool_icon(
+            '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/>', COLORS['text']))
+        self.dock_trash.move(5,max(1,(self.dock_context.height()-self.dock_trash.height())//2))
+        self.dock_trash.show()
+
+    def move_dock_drag(self, distance):
+        picker = self.dock_drag_source
+        if picker is None:
+            return
+        self.dock_drag_preview.move(picker.pos()-QPoint(distance,0))
+        self.dock_drag_preview.raise_()
+        self.dock_delete_glass.reveal(min(1.,distance/36))
+        self.dock_delete_glass.raise_()
+        self.dock_trash.setVisible(distance > 0)
+        self.dock_trash.raise_()
+
+    def finish_dock_drag(self, point):
+        item = self.dock_drag_item
+        if item is None:
+            return
+        trash = self.dock_trash
+        delete = trash.isVisible() and trash.rect().contains(trash.mapFromGlobal(point))
+        self.clear_dock_drag()
+        if delete and item.treeWidget() is self.tree:
+            self.delete_sidebar_item(item,confirm=False)
+
+    def clear_dock_drag(self):
+        if self.dock_drag_source is not None:
+            self.dock_drag_source.preview_active = False
+            self.dock_drag_source.update()
+        self.dock_drag_source = None
+        self.dock_drag_item = None
+        self.dock_trash.hide()
+        self.dock_drag_preview.hide()
+        self.dock_delete_glass.reveal(0.)
+
     def docked_chat_menu(self, menu):
         project = self.current_project()
         if project is not None:
             for chat in self.project_chats(project):
-                action = menu.addAction(chat.item.text(0).replace('&','&&'))
+                action = menu.addAction(chat.item.icon(0), chat.item.text(0).replace('&','&&'))
                 action.setCheckable(True)
                 action.setChecked(chat is self.active_chat)
                 action.triggered.connect(lambda checked, item=chat.item: self.tree.setCurrentItem(item))
         if menu.actions():
             menu.addSeparator()
-        menu.addAction('新建聊天',lambda: self.new_chat(project))
+        menu.addAction('新建聊天',self.new_sidebar_chat)
         if self.active_chat is not None:
             self.chat_menu(menu.addMenu('管理当前聊天'),self.active_chat)
 
@@ -652,13 +949,49 @@ class WorkspacePane(QWidget):
         if chat is not None and turn in chat.turns and self.preview.open_link(url,self.chat_cwd(chat)):
             self.update_preview_visibility()
 
+    def open_file_preview(self, turn, reference):
+        self.history.file_popup.hide()
+        chat = self.active_chat
+        if chat is None or turn not in chat.turns:
+            return
+        path = project_file(reference,self.chat_cwd(chat))
+        if path is None:
+            return
+        if self.preview.open_file(path):
+            self.update_preview_visibility()
+        else:
+            self.show_failure('此文件无法在工作区预览。',chat.failed_turn)
+
+    def show_file_actions(self, turn, reference, anchor):
+        popup = self.history.file_popup
+        chat = self.active_chat
+        if reference is not None and chat is not None and turn in chat.turns:
+            path = project_file(reference,self.chat_cwd(chat))
+            if path is not None:
+                popup.show_path(turn,path,anchor)
+                return
+        if popup.isVisible():
+            popup.dismiss.start()
+
+    def open_file_action(self, folder):
+        popup = self.history.file_popup
+        chat = self.active_chat
+        if chat is None or popup.turn not in chat.turns or popup.path is None:
+            popup.hide()
+            return
+        path = project_file(str(popup.path),self.chat_cwd(chat))
+        popup.hide()
+        if path is None or not open_artifact(path,folder=folder):
+            self.show_failure('无法打开文件所在的文件夹。' if folder else '无法打开文件。',chat.failed_turn)
+
     def update_preview_visibility(self):
-        visible = not self.preview.image.isNull() and self.pages.currentWidget() is self.chat
+        self.update_artwork()
+        visible = self.preview.has_content() and self.pages.currentWidget() is self.chat
         if visible and self.preview.isHidden():
             self.preview.show()
             self.resize_preview(0.)
             if self.isVisible():
-                self.preview_motion.start()
+                start_motion(self.preview_motion)
             else:
                 self.resize_preview(1.)
         elif not visible:
@@ -668,49 +1001,54 @@ class WorkspacePane(QWidget):
     def resize_preview(self, progress):
         if self.preview.isHidden():
             return
-        height = max(0,self.split.height()-self.split.handleWidth())
-        lower = round(height*(1.-self.preview_split_ratio)*progress)
+        extent = self.split.height() if self.docked else self.split.width()
+        preview_size = round(extent*.5*progress)
         bar = self.history.verticalScrollBar()
         at_bottom = bar.value() >= bar.maximum()-6
-        self.split.setSizes([height-lower,lower])
+        self.split.setSizes([extent-preview_size,preview_size])
         if at_bottom:
             bar.setValue(bar.maximum())
 
-    def remember_preview_split(self):
-        self.preview_motion.stop()
-        upper,lower = self.split.sizes()
-        if lower and upper:
-            self.preview_split_ratio = upper/(upper+lower)
-
     def refresh_workspace_theme(self):
+        self.preview.refresh_theme()
         dark = COLORS['surface'] != LIGHT_COLORS['surface']
+        self.approval_detail.setStyleSheet(themed('''
+            QPlainTextEdit#workApprovalDetail {
+                background:$elevated; color:$text; border:1px solid $border;
+                border-radius:8px; padding:4px 6px;
+                selection-background-color:$selection; selection-color:$text;
+            }
+        '''))
         self.sidebar.refresh_sidebar_theme()
+        self.tree.refresh_delete_icon()
         for section in self.library_sections:
             section.refresh_sidebar_theme()
         sidebar_color = sidebar_colors()['muted']
+        self.waiting_feedback_icon = tool_icon(
+            '<path d="M20 11a6 6 0 0 1-6 6H9l-4 3v-4a6 6 0 0 1-2-5 6 6 0 0 1 6-6h5a6 6 0 0 1 6 6Z"/>'
+            '<path d="M9 11h.01m3 0h.01m3 0h.01"/>', sidebar_color)
+        self.task_finished_icon = tool_icon('<circle cx="12" cy="12" r="3" stroke-width="5"/>', sidebar_color)
+        self.quota.setStyleSheet(themed('QProgressBar#workQuotaBar::chunk { background:$primary; }'))
+        for chat in self.chats.values():
+            self.refresh_chat_status(chat)
         plus = tool_icon('<path d="M12 5v14M5 12h14"/>', sidebar_color)
         self.sidebar.findChild(QPushButton, 'workNewChat').setIcon(plus)
         self.sidebar.findChild(QPushButton, 'workAddProject').setIcon(plus)
-        self.more_icon = tool_icon('<path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="2.7"/>', sidebar_color)
-        for control in self.tree.findChildren(MenuButton, 'workChatMenu'):
-            control.setIcon(self.more_icon)
         replacements = {'#665E61': sidebar_color} if dark else {}
         self.folder_icon = tinted_svg_icon(self.icon_dir/'folder.svg', replacements)
         for project in self.projects.values():
             project.setIcon(0, self.folder_icon)
         if dark:
-            self.composer.setStyleSheet('''
-                QFrame#workComposer {
-                    background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #302D2E,stop:0.45 #292627,stop:1 #262324);
-                    border:1px solid #514A4D; border-radius:20px;
-                }
-                QPlainTextEdit#workInput { color:#F6F2F3; placeholder-text-color:#E5DDDE; }
-                QLabel#workHint { color:#E5DDDE; }
-            ''')
-            foreground = '#E5DDDE'
+            self.composer.setStyleSheet(themed('''
+                QFrame#workComposer { background:$input; border:1px solid $border; border-radius:20px; }
+                QFrame#workComposer[editing="true"] {border-color:$focus;}
+                QPlainTextEdit#workInput { color:$text; placeholder-text-color:$muted; }
+                QLabel#workHint { color:$muted; }
+            '''))
+            foreground = COLORS['muted']
             capture_replacements = {'#382d39': foreground, '#8B1015': '#F0B5B7'}
         else:
-            self.composer.setStyleSheet('')
+            self.composer.setStyleSheet(themed('QFrame#workComposer {background:$input;border:1px solid $border;border-radius:20px;} QFrame#workComposer[editing="true"] {border-color:$focus;}'))
             foreground = LIGHT_COLORS['muted']
             capture_replacements = {}
         self.capture_button.setIcon(tinted_svg_icon(self.screenshot_icon_path, capture_replacements))
@@ -728,6 +1066,19 @@ class WorkspacePane(QWidget):
             self.model_button.setIcon(self.dock_model_icon())
         self.tree.viewport().update()
 
+    def sidebar_more(self, item, button):
+        if item is None:
+            return
+        from client_controls import PopupMenu
+        menu = PopupMenu(button)
+        if item.parent() is None:
+            self.project_menu(menu,item)
+        else:
+            chat = self.chats.get(item.data(0,Qt.ItemDataRole.UserRole))
+            if chat:
+                self.chat_menu(menu,chat)
+        menu.exec(button.mapToGlobal(QPoint(0,button.height())))
+
     def build_sidebar(self):
         sidebar = ProjectSidebar()
         sidebar.folders_dropped.connect(self.add_dropped_projects)
@@ -738,20 +1089,24 @@ class WorkspacePane(QWidget):
         self.library_timer = QTimer(self,interval=1500)
         self.library_timer.timeout.connect(self.refresh_library)
         self.library_sections = (
-            LibrarySection('MCP','<path d="M8 6h8v4H8zM8 14h8v4H8zM12 10v4M5 8h3m8 8h3"/>',
-                           self.sync_library_refresh),
+            LibrarySection('MCP','<path d="M8 6h8v4H8zM8 14h8v4H8zM12 10v4M5 8h3m8 8h3"/>'),
             LibrarySection('Skills','<path d="M4 6c4-1 6 0 8 2 2-2 4-3 8-2v12c-4-1-6 0-8 2-2-2-4-3-8-2zm8 2v12"/>',
-                           self.sync_library_refresh),
+                           select=self.insert_library_skill),
         )
+        library_tabs = QHBoxLayout()
+        library_tabs.setSpacing(6)
+        column.addLayout(library_tabs)
         for section in self.library_sections:
+            library_tabs.addWidget(section.header,1)
             column.addWidget(section)
+            section.header.toggled.connect(lambda checked, section=section: self.library_toggled(section, checked))
         plus = tool_icon('<path d="M12 5v14M5 12h14"/>',LIGHT_COLORS['muted'])
         new = QPushButton(plus,'新聊天')
         new.setIconSize(QSize(20,20))
         new.setObjectName('workNewChat')
         new.setFont(emphasis_font())
-        new.clicked.connect(lambda: self.new_chat(self.current_project()))
-        column.addWidget(new)
+        new.clicked.connect(self.new_sidebar_chat)
+        column.insertWidget(0,new)
 
         heading = QHBoxLayout()
         section = QLabel('项目')
@@ -768,22 +1123,21 @@ class WorkspacePane(QWidget):
         heading.addWidget(add)
         column.addLayout(heading)
 
-        self.tree = WorkspaceTree()
+        self.tree = WorkspaceTree(sidebar,self.can_delete_sidebar_item)
+        self.tree.more_requested.connect(self.sidebar_more)
         self.tree.setAccessibleName('项目与聊天')
         self.tree.setHeaderHidden(True)
-        self.tree.setColumnCount(2)
-        header = self.tree.header()
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1,QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(1,24)
+        self.tree.setColumnCount(1)
         self.tree.setMouseTracking(True)
-        self.tree.setIndentation(12)
+        self.tree.setIndentation(16)
         self.tree.setUniformRowHeights(True)
         self.tree.setExpandsOnDoubleClick(False)
+        compact_scroll(self.tree)
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.tree.currentItemChanged.connect(self.select_chat)
-        self.tree.itemDoubleClicked.connect(self.open_folder)
+        self.tree.itemDoubleClicked.connect(self.rename_sidebar_item)
+        self.tree.delete_requested.connect(lambda item: self.delete_sidebar_item(item, confirm=False))
+        self.tree.order_changed.connect(self.save_sidebar_order)
         shortcut = QShortcut(QKeySequence(Qt.Key.Key_Delete),self.tree)
         shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         shortcut.activated.connect(self.delete_selected_chat)
@@ -794,6 +1148,7 @@ class WorkspacePane(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.animate_busy_chats()
         self.sync_library_refresh()
 
     def hideEvent(self, event):
@@ -819,8 +1174,15 @@ class WorkspacePane(QWidget):
             pass
         self.voice_note = ''
 
+    def library_toggled(self, section, checked):
+        if checked:
+            for other in self.library_sections:
+                if other is not section:
+                    other.header.setChecked(False)
+        self.sync_library_refresh()
+
     def sync_library_refresh(self):
-        if self.isVisible() and any(section.header.isChecked() for section in self.library_sections):
+        if self.sidebar.isVisible() and any(section.header.isChecked() for section in self.library_sections):
             self.refresh_library()
             self.library_timer.start()
         else:
@@ -831,6 +1193,22 @@ class WorkspacePane(QWidget):
         for section, items in zip(self.library_sections,entries):
             section.set_entries(items)
 
+    def insert_library_skill(self, name):
+        if self.active_chat is None:
+            self.new_sidebar_chat()
+        if not self.input.isEnabled():
+            return
+        mention = f'${name}'
+        if mention not in self.input.toPlainText().split():
+            cursor = self.input.textCursor()
+            cursor.clearSelection()
+            previous = QTextCursor(cursor)
+            previous.movePosition(QTextCursor.MoveOperation.PreviousCharacter, QTextCursor.MoveMode.KeepAnchor)
+            character = previous.selectedText()
+            prefix = ' ' if character and not character.isspace() else ''
+            cursor.insertText(f'{prefix}{mention} ')
+            self.input.setTextCursor(cursor)
+        self.input.setFocus()
     @property
     def pictures(self):
         return self.active_chat.pictures if self.active_chat is not None else ()
@@ -863,13 +1241,25 @@ class WorkspacePane(QWidget):
             preferences = json.loads(self.project_preferences.read_text(encoding='utf-8'))
             names = {Path(path) if path else None: name for path,name in preferences.get('names',{}).items()
                      if isinstance(name,str) and name.strip()}
-            return names, preferences.get('unassigned_hidden') is True
+            projects = self.preference_order(preferences.get('project_order'))
+            project_order = list(dict.fromkeys(Path(path) if path else None for path in projects))
+            stored_chats = preferences.get('chat_order')
+            chat_order = {Path(path) if path else None: self.preference_order(threads)
+                          for path,threads in stored_chats.items()} if isinstance(stored_chats,dict) else {}
+            return names, preferences.get('unassigned_hidden') is True, project_order, chat_order
         except (OSError, ValueError, AttributeError):
-            return {}, False
+            return {}, False, [], {}
+
+    @staticmethod
+    def preference_order(value):
+        return list(dict.fromkeys(key for key in value if isinstance(key,str))) if isinstance(value,list) else []
 
     def save_project_preferences(self):
         preferences = {'names':{str(path) if path is not None else '':name for path,name in self.project_names.items()},
-                       'unassigned_hidden':self.unassigned_hidden}
+                       'unassigned_hidden':self.unassigned_hidden,
+                       'project_order':[str(path) if path is not None else '' for path in self.project_order],
+                       'artwork':self.artwork_preference,
+                       'chat_order':{str(path) if path is not None else '':order for path,order in self.chat_order.items()}}
         try:
             self.project_preferences.parent.mkdir(parents=True,exist_ok=True)
             temporary = self.project_preferences.with_suffix('.tmp')
@@ -878,12 +1268,31 @@ class WorkspacePane(QWidget):
         except OSError:
             QMessageBox.warning(self,'无法保存项目设置','本次改动已显示，重启后可能需要重新设置。')
 
-    def sidebar_menu(self, label, populate):
-        button = MenuButton('workChatMenu',label,populate)
-        button.setIcon(self.more_icon)
-        button.setIconSize(QSize(17,17))
-        button.setFixedSize(23,26)
-        return button
+    @staticmethod
+    def merge_sidebar_order(saved, visible):
+        # Keep positions for sessions that have not yet arrived from thread/list.
+        seen = set(visible)
+        updated = iter(visible)
+        merged = [next(updated) if key in seen else key for key in saved]
+        merged.extend(updated)
+        return merged
+
+    def save_sidebar_order(self, parent):
+        if parent is None:
+            visible = [self.project_path(self.tree.topLevelItem(index)) for index in range(self.tree.topLevelItemCount())]
+            self.project_order = self.merge_sidebar_order(self.project_order,visible)
+        else:
+            path = self.project_path(parent)
+            visible = [chat.thread_id for chat in self.project_chats(parent) if chat.thread_id]
+            self.chat_order[path] = self.merge_sidebar_order(self.chat_order.get(path,[]),visible)
+        self.save_project_preferences()
+
+    @staticmethod
+    def sidebar_insert_position(order, key, visible):
+        rank = {value:index for index,value in enumerate(order)}
+        end = len(rank)
+        position = rank.get(key,end)
+        return next((index for index,value in enumerate(visible) if rank.get(value,end) > position),len(visible))
 
     def add_project(self, path, *, select=True):
         if path in self.projects:
@@ -897,30 +1306,22 @@ class WorkspacePane(QWidget):
         project.setIcon(0,self.folder_icon)
         if path:
             project.setData(0,Qt.ItemDataRole.UserRole,str(path))
-            project.setToolTip(0,f'{path}\n双击打开文件夹')
-        self.tree.addTopLevelItem(project)
+            project.setToolTip(0,f'{path}\n双击重命名')
+        visible = [self.project_path(self.tree.topLevelItem(index)) for index in range(self.tree.topLevelItemCount())]
+        self.tree.insertTopLevelItem(self.sidebar_insert_position(self.project_order,path,visible),project)
         self.projects[path] = project
-        more = self.sidebar_menu('项目操作',lambda menu: self.project_menu(menu,project))
-        self.tree.setItemWidget(project,1,more)
         if select:
             self.new_chat(project)
         return project
 
-    def open_folder(self, item, _column):
-        if item.parent() is None:
-            directory = item.data(0,Qt.ItemDataRole.UserRole)
-            if directory and not QDesktopServices.openUrl(QUrl.fromLocalFile(directory)):
-                self.show_failure('无法打开项目文件夹')
-
-    def create_desktop_project(self):
-        location = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
+    def create_managed_project(self):
+        directory = self.codex.home/'projects'
         try:
-            if not location:
-                raise FileNotFoundError
-            desktop = Path(location).resolve(strict=True)
+            directory.mkdir(parents=True, exist_ok=True)
+            directory = directory.resolve()
             for number in count(1):
-                name = 'Ronova 新聊天' if number == 1 else f'Ronova 新聊天 ({number})'
-                path = desktop/name
+                name = '新项目' if number == 1 else f'新项目 ({number})'
+                path = directory/name
                 if path in self.projects:
                     continue
                 try:
@@ -929,18 +1330,22 @@ class WorkspacePane(QWidget):
                     continue
                 break
         except OSError:
-            self.show_failure('无法在桌面新建项目文件夹，请检查桌面目录是否可写，或手动选择项目文件夹。')
+            self.show_failure('无法在若娜瓦数据目录新建项目，请检查目录是否可写，或手动选择项目文件夹。')
             return None
         project = self.add_project(path,select=False)
         self.project_names[path] = path.name
         self.save_project_preferences()
         return project
 
+    def new_sidebar_chat(self):
+        item = self.tree.currentItem()
+        self.new_chat(item if item is not None and item.parent() is None else None)
+
     def new_chat(self, project):
         if project is not None and project is self.deleting_project:
             return
         if project is None or self.project_path(project) is None:
-            project = self.create_desktop_project()
+            project = self.create_managed_project()
             if project is None:
                 return
         chat = self.add_chat(project)
@@ -953,8 +1358,6 @@ class WorkspacePane(QWidget):
         with QSignalBlocker(self.tree):
             previous.removeChild(item)
             project.insertChild(0,item)
-            more = self.sidebar_menu('聊天操作',lambda menu: self.chat_menu(menu,chat))
-            self.tree.setItemWidget(item,1,more)
             project.setExpanded(True)
             self.tree.setCurrentItem(item)
         self.refresh_project_picker()
@@ -968,11 +1371,11 @@ class WorkspacePane(QWidget):
         self.chats[key] = chat
         if thread_id:
             self.codex_chats[thread_id] = chat
-            project.addChild(item)
+            order = self.chat_order.get(self.project_path(project),[])
+            visible = [other.thread_id for other in self.project_chats(project)]
+            project.insertChild(self.sidebar_insert_position(order,thread_id,visible),item)
         else:
             project.insertChild(0,item)
-        more = self.sidebar_menu('聊天操作',lambda menu: self.chat_menu(menu,chat))
-        self.tree.setItemWidget(item,1,more)
         project.setExpanded(True)
         return chat
 
@@ -982,13 +1385,10 @@ class WorkspacePane(QWidget):
 
     def select_chat(self, item, previous=None):
         if item is not None and item.parent() is None:
-            child = item.child(0)
-            if self.active_chat is not None and self.active_chat.item.parent() is item:
-                child = self.active_chat.item
-            if child is not None:
-                item.setExpanded(True)
-                self.tree.setCurrentItem(child)
-                return
+            item.setExpanded(True)
+            # Keep the project row selected so New Chat can use it while the conversation remains visible.
+            current = self.active_chat
+            item = current.item if current is not None and current.item.parent() is item else item.child(0)
         chat = self.chats.get(item.data(0,Qt.ItemDataRole.UserRole)) if item is not None else None
         if self.active_chat is chat:
             self.refresh_project_picker()
@@ -1010,9 +1410,11 @@ class WorkspacePane(QWidget):
         self.render_history(force_bottom=True)
         self.refresh_preview()
         self.load_codex_history(chat)
+        if chat and chat.request and chat.request.approvals:
+            QTimer.singleShot(0, self.show_next_question)
 
     def chat_busy(self, chat):
-        return bool(chat and (chat.request or chat.compacting or chat.deleting or chat.renaming
+        return bool(chat and (chat.request or chat.steering or chat.compacting or chat.deleting or chat.renaming
                               or chat.loading_history or chat.item.parent() is self.deleting_project))
 
     def set_chat_title(self, chat, title):
@@ -1028,9 +1430,8 @@ class WorkspacePane(QWidget):
         if self.chat_busy(chat) or chat.server_deleted:
             return
         previous = chat.item.toolTip(0)
-        value, accepted = QInputDialog.getText(self,'重命名聊天','聊天名称',text=previous)
-        title = ' '.join(value.split())
-        if (not accepted or not title or title == previous or self.chat_busy(chat)
+        title = self.prompt_name('重命名聊天', '聊天名称', previous)
+        if (not title or title == previous or self.chat_busy(chat)
                 or chat.server_deleted or chat.item.treeWidget() is not self.tree):
             return
         if not chat.thread_id:
@@ -1066,10 +1467,27 @@ class WorkspacePane(QWidget):
         remove.triggered.connect(lambda: self.delete_chat(chat))
 
     def delete_selected_chat(self):
-        if self.active_chat is not None:
-            self.delete_chat(self.active_chat)
-        elif self.tree.currentItem() is not None and self.tree.currentItem().parent() is None:
-            self.delete_project(self.tree.currentItem())
+        if item := self.tree.currentItem():
+            self.delete_sidebar_item(item)
+
+    def rename_sidebar_item(self, item, _column):
+        if item.parent() is None:
+            self.rename_project(item)
+        else:
+            self.rename_chat(self.chats[item.data(0, Qt.ItemDataRole.UserRole)])
+
+    def can_delete_sidebar_item(self, item):
+        if self.deletion_in_progress():
+            return False
+        if item.parent() is None:
+            return not any(self.chat_busy(chat) for chat in self.project_chats(item))
+        return not self.chat_busy(self.chats[item.data(0, Qt.ItemDataRole.UserRole)])
+
+    def delete_sidebar_item(self, item, *, confirm=True):
+        if item.parent() is None:
+            self.delete_project(item, confirm=confirm)
+        else:
+            self.delete_chat(self.chats[item.data(0, Qt.ItemDataRole.UserRole)], confirm=confirm)
 
     def project_menu(self, menu, project):
         rename = menu.addAction(self.rename_icon,'重命名项目')
@@ -1086,14 +1504,11 @@ class WorkspacePane(QWidget):
         path = project.data(0,Qt.ItemDataRole.UserRole)
         return Path(path) if path else None
 
-    def rename_project(self, project):
-        if project is self.deleting_project:
-            return
-        previous = project.text(0)
-        dialog = ProjectDialog(self, '重命名项目', '确定')
+    def prompt_name(self, title, label_text, previous):
+        dialog = ProjectDialog(self, title, '确定')
         field = QLineEdit(previous)
-        field.setAccessibleName('项目名称')
-        label = QLabel('项目名称')
+        field.setAccessibleName(label_text)
+        label = QLabel(label_text)
         label.setBuddy(field)
         dialog.body.addWidget(label)
         dialog.body.addWidget(field)
@@ -1101,10 +1516,16 @@ class WorkspacePane(QWidget):
         field.selectAll()
         field.setFocus()
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        value = field.text()
+        name = ' '.join(field.text().split()) if accepted else ''
         dialog.deleteLater()
-        name = ' '.join(value.split())
-        if (not accepted or not name or name == previous or project is self.deleting_project
+        return name
+
+    def rename_project(self, project):
+        if project is self.deleting_project:
+            return
+        previous = project.text(0)
+        name = self.prompt_name('重命名项目', '项目名称', previous)
+        if (not name or name == previous or project is self.deleting_project
                 or project.treeWidget() is not self.tree):
             return
         self.project_names[self.project_path(project)] = name
@@ -1120,12 +1541,14 @@ class WorkspacePane(QWidget):
         return [self.chats[project.child(index).data(0,Qt.ItemDataRole.UserRole)]
                 for index in range(project.childCount())]
 
-    def delete_project(self, project):
-        if self.deletion_in_progress() or any(self.chat_busy(chat) for chat in self.project_chats(project)):
-            return
+    def confirm_project_deletion(self, project):
         dialog = ProjectDialog(self, '删除项目', '删除')
+        path = self.project_path(project)
+        details = '项目下的聊天和相关缓存将删除。'
+        if path is not None:
+            details += f'以下目录及目录内文件将移入回收站。\n{path}'
         for text in (f'从加班区删除「{project.text(0)}」？',
-                     '项目下的聊天和相关缓存将永久删除。磁盘上的原项目目录和文件会保留。'):
+                     details):
             label = QLabel(text)
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
@@ -1134,10 +1557,19 @@ class WorkspacePane(QWidget):
         dialog.cancel.setFocus()
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         dialog.deleteLater()
-        if not accepted:
+        return accepted
+
+    def delete_project(self, project, *, confirm=True):
+        if not self.can_delete_sidebar_item(project):
             return
-        if (project.treeWidget() is not self.tree or self.deletion_in_progress()
-                or any(self.chat_busy(chat) for chat in self.project_chats(project))):
+        if (confirm or self.project_path(project) is not None) and not self.confirm_project_deletion(project):
+            return
+        if project.treeWidget() is not self.tree or not self.can_delete_sidebar_item(project):
+            return
+        try:
+            self.project_recycle_target(project)
+        except (OSError,RuntimeError) as exc:
+            self.show_failure(str(exc))
             return
         self.deleting_project = project
         self.refresh_controls()
@@ -1173,6 +1605,12 @@ class WorkspacePane(QWidget):
             QTimer.singleShot(0,self,lambda: self.delete_project_chats(project))
 
     def finish_project_deletion(self, project, error=''):
+        path = self.project_path(project)
+        if not error and path is not None:
+            try:
+                self.recycle_workspace_path(self.project_recycle_target(project))
+            except (OSError, RuntimeError) as exc:
+                error = str(exc)
         self.deleting_project = None
         if error:
             self.refresh_controls()
@@ -1181,18 +1619,33 @@ class WorkspacePane(QWidget):
             box.setTextFormat(Qt.TextFormat.PlainText)
             box.exec()
             return
-        path = self.project_path(project)
         del self.projects[path]
         if self.tree.currentItem() is project:
             self.tree.setCurrentItem(self.projects.get(None))
         self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(project))
         alias = self.project_names.pop(path,None)
+        order_changed = path in self.project_order or path in self.chat_order
+        if path in self.project_order:
+            self.project_order.remove(path)
+        self.chat_order.pop(path,None)
         if path is None:
             self.unassigned_hidden = True
-        if alias is not None or path is None:
+        if alias is not None or path is None or order_changed:
             self.save_project_preferences()
         self.refresh_project_picker()
         self.refresh_controls()
+
+    def project_recycle_target(self, project):
+        path = self.project_path(project)
+        if path is None:
+            return None
+        target = path.resolve()
+        profile = self.codex.home.resolve()
+        if (target == Path(target.anchor) or profile.is_relative_to(target)
+                or target == profile/'projects' or target != path.absolute()
+                or (target.exists() and not target.is_dir())):
+            raise OSError(f'此项目路径不能整体移入回收站：{path}')
+        return target
 
     def confirm_deletion(self, title, question, detail):
         box = QMessageBox(QMessageBox.Icon.Warning,title,question,parent=self)
@@ -1203,11 +1656,12 @@ class WorkspacePane(QWidget):
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         return box.exec() == QMessageBox.StandardButton.Yes
 
-    def delete_chat(self, chat):
+    def delete_chat(self, chat, *, confirm=True):
         if self.chat_busy(chat) or self.deletion_in_progress():
             return
-        if chat.thread_id or chat.draft or chat.pictures or chat.turns or (chat is self.active_chat and self.input.toPlainText()):
-            if not self.confirm_deletion('删除聊天','确定删除这个聊天？','这条聊天记录和相关缓存将永久删除。'):
+        if confirm and (chat.thread_id or chat.draft or chat.pictures or chat.turns
+                        or (chat is self.active_chat and self.input.toPlainText())):
+            if not self.confirm_deletion('删除聊天','确定删除这个聊天？','聊天记录和缓存将删除，此对话创建的项目文件将移入回收站。'):
                 return
         if chat.item.treeWidget() is self.tree and not self.chat_busy(chat) and not self.deletion_in_progress():
             self.delete_chat_data(chat)
@@ -1232,21 +1686,59 @@ class WorkspacePane(QWidget):
             return
         legacy = {path for turn in chat.turns for picture in turn.pictures
                   if (path := self.legacy_media(self.codex.media / (picture.key+'.png'))) is not None}
+        changes = []
+        recycle_individual = self.deleting_project is None or self.project_path(self.deleting_project) is None
         self.list_turn_media(chat.thread_id,legacy,
-                             lambda error: self.delete_media_ready(chat,legacy,completed,error))
+                             lambda error: self.delete_media_ready(chat,legacy,completed,error,changes),
+                             changes=changes if recycle_individual else None)
 
-    def delete_media_ready(self, chat, legacy, completed, error):
+    @staticmethod
+    def recycle_workspace_path(path):
+        if path.exists():
+            file = QFile(str(path))
+            if not file.moveToTrash():
+                raise OSError(f'无法移入回收站：{path}（{file.errorString()}）')
+
+    def delete_media_ready(self, chat, legacy, completed, error, changes):
         if error:
             self.chat_deleted(chat,error,completed)
-        elif legacy:
-            self.exclude_shared_media(chat.thread_id,legacy,
-                                      lambda error: self.delete_thread(chat,legacy,completed,error))
         else:
-            self.delete_thread(chat,legacy,completed,'')
+            root = self.chat_cwd(chat)
+            paths = set()
+            for turn in reversed(changes):
+                for item in turn.get('items',[]):
+                    if item.get('type') != 'fileChange' or item.get('status') != 'completed':
+                        continue
+                    for change in item.get('changes',[]):
+                        kind = change.get('kind') or {}
+                        path = change.get('path')
+                        dest = kind.get('movePath') or kind.get('move_path')
+                        if kind.get('type') == 'add':
+                            paths.add(path)
+                        elif path in paths and (dest or kind.get('type') == 'delete'):
+                            paths.discard(path)
+                            if dest:
+                                paths.add(dest)
+            chat.delete_artifacts = {path for value in paths
+                                     if (path := project_file(value,root,follow_links=False)) is not None}
+            if legacy or chat.delete_artifacts:
+                self.exclude_shared_media(chat.thread_id,legacy,
+                                          lambda error: self.delete_thread(chat,legacy,completed,error),
+                                          artifacts=chat.delete_artifacts, root=root)
+            else:
+                self.delete_thread(chat,legacy,completed,'')
 
     def delete_thread(self, chat, legacy, completed, error):
         if error:
             self.chat_deleted(chat,error,completed)
+            return
+        try:
+            for path in tuple(chat.delete_artifacts):
+                if project_file(str(path),self.chat_cwd(chat),follow_links=False) == path:
+                    self.recycle_workspace_path(path)
+                chat.delete_artifacts.discard(path)
+        except OSError as exc:
+            self.chat_deleted(chat,str(exc),completed)
             return
         chat.delete_files.update(legacy)
         chat.delete_files.update(path.with_suffix('.tmp') for path in legacy)
@@ -1273,8 +1765,8 @@ class WorkspacePane(QWidget):
                     json.dump(sorted(path.name for path in chat.delete_files),stream)
                 temporary.replace(journal)
                 self.clear_media_journal(journal)
-        except OSError:
-            self.chat_deleted(chat,'聊天记录已删除，本地截图缓存未清理完。可再次选择删除重试。',completed)
+        except OSError as exc:
+            self.chat_deleted(chat,f'聊天已删除，文件清理未完成。可再次选择删除重试。{exc}',completed)
             return
         self.chat_deleted(chat,'',completed)
 
@@ -1323,6 +1815,11 @@ class WorkspacePane(QWidget):
             self.codex_chats.pop(chat.thread_id,None)
             self.codex.loaded.discard(chat.thread_id)
         project = item.parent()
+        order = self.chat_order.get(self.project_path(project),[])
+        if chat.thread_id and chat.thread_id in order:
+            order.remove(chat.thread_id)
+            if project is not self.deleting_project:
+                self.save_project_preferences()
         index = project.indexOfChild(item)
         was_active = chat is self.active_chat
         if was_active:
@@ -1443,6 +1940,28 @@ class WorkspacePane(QWidget):
         menu.addAction(self.usage_label(chat.usage if chat else None)).setEnabled(False)
         self.add_compact_action(menu, chat)
 
+    def update_artwork(self):
+        if hasattr(self,'backdrop'):
+            self.backdrop.set_state(self.artwork_preference,bool(self.input.toPlainText()),
+                                    bool(self.turns),self.preview.has_content())
+
+    def set_artwork_preference(self, preference):
+        self.artwork_preference = preference
+        self.save_project_preferences()
+        self.update_artwork()
+
+    def workspace_menu(self, menu):
+        chat = self.active_chat
+        if chat:
+            self.chat_menu(menu,chat)
+            menu.addSeparator()
+        menu.addAction('背景插画').setEnabled(False)
+        for preference,label in (('always','始终显示'),('auto','自动隐藏'),('hidden','始终隐藏')):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self.artwork_preference == preference)
+            action.triggered.connect(lambda checked=False,p=preference: self.set_artwork_preference(p))
+
     def composer_menu(self, menu):
         chat = self.active_chat
         self.add_compact_action(menu, chat)
@@ -1494,6 +2013,9 @@ class WorkspacePane(QWidget):
         self.refresh_controls()
 
     def dictation_changed(self, active):
+        from shiboken6 import isValid
+        if not isValid(self.codex) or not isValid(self.mic) or not isValid(self.codex.process):
+            return
         self.mic.setChecked(bool(active))
         self.mic.setIcon(self.mic_icon_active if active else self.mic_icon)
         self.mic.setProperty('listening', bool(active))
@@ -1565,14 +2087,22 @@ class WorkspacePane(QWidget):
         self.voice_note = ''
 
     def refresh_controls(self):
+        self.update_artwork()
         chat = self.active_chat
         request = self.request
         active = request is not None
         busy = self.chat_busy(chat) or bool(chat and chat.server_deleted)
-        self.input.setEnabled(chat is not None and not chat.deleting and not chat.server_deleted
-                              and chat.item.parent() is not self.deleting_project)
-        self.send.setVisible(not active)
-        self.send.setEnabled(bool(chat and not busy and (self.input.toPlainText().strip() or self.pictures)))
+        editable = chat is not None and not chat.deleting and not chat.server_deleted and chat.item.parent() is not self.deleting_project
+        self.input.setEnabled(editable)
+        for row in self.history.rows.values():
+            row.regenerate.setEnabled(editable and not busy)
+        has_input = bool(self.input.toPlainText().strip() or self.pictures)
+        self.send.setVisible(not active or has_input)
+        self.send.setEnabled(editable and has_input and (self.can_supplement(chat) if active else not busy))
+        self.input.set_supplementing(active)
+        action = '发送补充要求' if active else '发送消息'
+        self.send.setAccessibleName(action)
+        self.send.setToolTip(f'Enter {action} · Shift+Enter 换行')
         self.stop.setVisible(active)
         stopping = active and request.stopping
         self.stop.setEnabled(not stopping)
@@ -1594,7 +2124,9 @@ class WorkspacePane(QWidget):
             status = '正在删除…'
         elif chat and chat.renaming:
             status = '正在重命名…'
-        if active:
+        if chat and chat.steering and not stopping:
+            status = '正在发送补充要求…'
+        elif active:
             status = '正在停止…' if stopping else ('正在制定计划…' if request.plan_mode else '')
         elif planning and not status:
             status = '计划模式'
@@ -1618,13 +2150,16 @@ class WorkspacePane(QWidget):
         name = model.get('displayName') or (chat.model if chat else None) or 'Codex'
         effort = (chat.effort if chat else None) or model.get('defaultReasoningEffort')
         label = f'{name} · {EFFORT_NAMES.get(effort,effort)}' if effort else name
-        self.model_button.setText(self.short_title(label) + ' ⌄')
+        self.model_button.setText(self.short_title(label) + ' ▾')
         self.model_button.setToolTip(label)
         usage = chat.usage if chat else None
         self.context_button.show_usage(usage)
         self.account_banner.setVisible(not self.codex.signed_in)
         self.account_text.setText(self.codex.message or ('正在连接 Codex…' if self.codex.connecting else
                                                         '使用 ChatGPT 账号登录 Codex'))
+        self.account_text.setToolTip(self.account_text.text())
+        if not self.codex.signed_in:
+            self.account_text.setText('连接中…' if self.codex.connecting else '登录 Codex 即可开始')
         self.refresh_approval()
 
     def show_failure(self, message, turn=None):
@@ -1761,17 +2296,119 @@ class WorkspacePane(QWidget):
             self.close_editor()
 
     def submit(self):
+        chat = self.active_chat
         question = self.input.toPlainText().strip()
         if not question and self.pictures:
             question = '请查看这些截图。' if len(self.pictures)>1 else '请查看这张截图。'
-        if not question or self.active_chat is None or self.chat_busy(self.active_chat) or self.active_chat.server_deleted:
+        if (not question or chat is None or chat.deleting or chat.server_deleted
+                or chat.item.parent() is self.deleting_project):
             return
         if len(question)>4000:
             self.show_failure('请输入 1–4000 字的问题')
             return
-        if not self.start_codex(WorkspaceTurn(question,self.pictures)): return
+        if chat.request:
+            if self.can_supplement(chat):
+                self.send_supplement(chat, WorkspaceMessage(question,self.pictures))
+            return
+        if self.chat_busy(chat) or not self.start_codex(WorkspaceTurn(question,self.pictures)):
+            return
         self.stop_playback()
         self.input.clear()
+        self.set_pictures(())
+
+    def regenerate_reply(self, turn):
+        message = turn.supplements[-1] if turn.supplements else turn
+        self.edit_sent_message(turn,message,message.question,branch_label="重新生成")
+
+    def edit_sent_message(self, turn, message, text, *, branch_label="修改"):
+        chat = self.active_chat
+        if not chat or self.chat_busy(chat) or chat.server_deleted:
+            self.show_failure('请等待当前任务结束后再修改消息。')
+            return
+        if turn not in chat.turns or not chat.thread_id or not turn.codex_id:
+            self.show_failure('这条消息缺少会话记录，暂时无法修改。')
+            return
+        if len(text) > 4000:
+            self.show_failure('请输入 1–4000 字的问题。')
+            return
+        messages = [turn,*turn.supplements]
+        if message not in messages:
+            return
+        index = messages.index(message)
+        prior = messages[:index]
+        question = '\n\n'.join([*(entry.question for entry in prior),text])
+        pictures = tuple(picture for entry in (*prior,message) for picture in entry.pictures)
+        try:
+            self.validate_codex_pictures(chat,pictures)
+        except ChatError as exc:
+            self.show_failure(str(exc))
+            return
+        chat.compacting = True
+        self.refresh_controls()
+        params = self.thread_options(chat,self.chat_cwd(chat),self.turn_options(chat))
+        params['beforeTurnId'] = turn.codex_id
+        self.codex.call('thread/fork',params,
+                        lambda result,error: self.edited_thread_ready(chat,turn,question,pictures,result,error,branch_label))
+
+    def edited_thread_ready(self, chat, turn, question, pictures, result, error, branch_label='修改'):
+        chat.compacting = False
+        thread_id = (result.get('thread') or {}).get('id')
+        if error or not thread_id:
+            if chat is self.active_chat:
+                self.show_failure('无法修改消息：' + (str(error) if error else 'Codex 未返回新会话。'))
+                self.refresh_controls()
+            else:
+                chat.alert = '无法修改消息：' + (str(error) if error else 'Codex 未返回新会话。')
+            return
+        branch = self.add_chat(chat.item.parent(),chat.item.toolTip(0) + f'（{branch_label}）',thread_id)
+        branch.history_loaded = True
+        branch.turns = list(chat.turns[:chat.turns.index(turn)])
+        branch.permission, branch.model, branch.effort = chat.permission, chat.model, chat.effort
+        branch.plan_mode = chat.plan_mode
+        branch.codex_used_plan_mode = chat.codex_used_plan_mode
+        self.codex.loaded.add(thread_id)
+        self.tree.setCurrentItem(branch.item)
+        self.start_codex(WorkspaceTurn(question,pictures))
+
+    def can_supplement(self, chat):
+        run = chat.request
+        return bool(self.codex.connected and run and run.turn_id and not run.stopping and not chat.steering)
+
+    def send_supplement(self, chat, message):
+        run = chat.request
+        try:
+            self.validate_codex_pictures(chat,message.pictures)
+            inputs = self.codex_input(chat.thread_id,message)
+        except (ChatError, OSError) as exc:
+            self.show_failure(str(exc) if isinstance(exc,ChatError) else '无法保存要补充给 Codex 的截图。')
+            return
+        chat.steering = True
+        self.dismiss_alert()
+        self.input.clear()
+        chat.draft = ''
+        self.set_pictures(())
+        self.codex.call('turn/steer', {'threadId':chat.thread_id,'expectedTurnId':run.turn_id,'input':inputs},
+                        lambda result,error: self.supplement_received(run,message,result,error),
+                        disconnect_on_timeout=False,timeout_error='等待补充要求的送达确认超时。')
+
+    def supplement_received(self, run, message, result, error):
+        chat = run.chat
+        chat.steering = False
+        if error or result.get('turnId') != run.turn_id:
+            chat.alert = '未确认补充要求已送达，内容已放回输入框。' + (f' {error}' if error else '')
+            draft = self.input.toPlainText() if chat is self.active_chat else chat.draft
+            chat.draft = '\n\n'.join(part for part in (message.question,draft) if part)
+            chat.pictures = tuple({picture.key:picture for picture in (*message.pictures,*chat.pictures)}.values())
+            if chat is self.active_chat:
+                self.input.setPlainText(chat.draft)
+                self.input.moveCursor(QTextCursor.MoveOperation.End)
+                self.render_attachments()
+        else:
+            run.turn.supplements.append(message)
+        if chat is self.active_chat:
+            self.refresh_alert()
+            self.refresh_controls()
+            self.render_history()
 
     def retry_request(self):
         chat = self.active_chat
@@ -1790,6 +2427,8 @@ class WorkspacePane(QWidget):
         turn.items.clear()
         turn.codex_id = None
         chat.request = request
+        chat.task_finished = False
+        self.refresh_chat_status(chat)
         chat.failed_turn = None
         self.dismiss_alert()
         self.refresh_controls(); self.render_history(force_bottom=True)
@@ -1867,8 +2506,10 @@ class WorkspacePane(QWidget):
             return path
         return None
 
-    def list_turn_media(self, thread_id, paths, finished, *, exclude=False):
+    def list_turn_media(self, thread_id, paths, finished, *, exclude=False, changes=None):
         def consume(turns):
+            if changes is not None:
+                changes.extend(turns)
             for turn in turns:
                 for item in turn.get('items',[]):
                     if item.get('type') != 'userMessage':
@@ -1885,18 +2526,34 @@ class WorkspacePane(QWidget):
         self.read_pages('thread/turns/list',{'threadId':thread_id,'limit':24,'itemsView':'full',
                                               'sortDirection':'desc'},consume,finished)
 
-    def exclude_shared_media(self, thread_id, paths, finished):
-        others = set()
+    def exclude_shared_media(self, thread_id, paths, finished, *, artifacts=None, root=None):
+        others = {}
 
         def visit(thread):
             if thread['id'] != thread_id:
-                others.add(thread['id'])
+                others[thread['id']] = thread.get('cwd')
 
         def scan_next(error):
-            if error or not paths or not others:
+            if error or not (paths or artifacts) or not others:
                 finished(error)
             else:
-                self.list_turn_media(others.pop(),paths,scan_next,exclude=True)
+                other_id,cwd = others.popitem()
+                changes = [] if artifacts and cwd and Path(cwd) == root else None
+                if paths or changes is not None:
+                    self.list_turn_media(other_id,paths,lambda error: scanned(changes,error),
+                                         exclude=True,changes=changes)
+                else:
+                    QTimer.singleShot(0,self,lambda: scan_next(''))
+
+        def scanned(changes,error):
+            for turn in changes or ():
+                for item in turn.get('items',[]):
+                    if item.get('type') == 'fileChange':
+                        for change in item.get('changes',[]):
+                            kind = change.get('kind') or {}
+                            for value in (change.get('path'),kind.get('movePath'),kind.get('move_path')):
+                                artifacts.discard(project_file(value,root))
+            scan_next(error)
 
         def active_listed(error):
             if error:
@@ -1928,12 +2585,11 @@ class WorkspacePane(QWidget):
                 if raw.get('id') in current_ids:
                     continue
                 items = raw.get('items',[])
-                inputs = [value for item in items if item.get('type') == 'userMessage'
-                          for value in item.get('content',[])]
-                question = '\n'.join(value.get('text','') for value in inputs if value.get('type') == 'text')
-                pictures = tuple(picture for value in inputs if value.get('type') == 'localImage' and value.get('path')
-                                 if (picture := self.restore_picture(value['path'])) is not None)
-                turn = WorkspaceTurn(question,pictures,state=self.codex_turn_state(raw),codex_id=raw.get('id'))
+                messages = [self.read_codex_message(item.get('content',[]))
+                            for item in items if item.get('type') == 'userMessage']
+                first = messages[0] if messages else WorkspaceMessage('')
+                turn = WorkspaceTurn(first.question,first.pictures,state=self.codex_turn_state(raw),
+                                     codex_id=raw.get('id'),supplements=messages[1:])
                 turn.items = {item['id']:item for item in items if item.get('type') in CODEX_ITEMS}
                 restored.append(turn)
             chat.turns = (restored + chat.turns)[-24:]
@@ -1942,6 +2598,12 @@ class WorkspacePane(QWidget):
             self.refresh_controls()
             self.render_history(force_bottom=True)
             self.refresh_preview()
+
+    def read_codex_message(self, inputs):
+        question = '\n'.join(value.get('text','') for value in inputs if value.get('type') == 'text')
+        pictures = tuple(picture for value in inputs if value.get('type') == 'localImage' and value.get('path')
+                         if (picture := self.restore_picture(value['path'])) is not None)
+        return WorkspaceMessage(question,pictures)
 
     def restore_picture(self, filename):
         path = Path(filename)
@@ -1969,19 +2631,14 @@ class WorkspacePane(QWidget):
         if not needs_project and not cwd.is_dir():
             self.show_failure('找不到这个项目文件夹，请确认目录仍然存在。',retry)
             return False
-        if turn.pictures:
-            model = self.catalog_model(chat)
-            if 'image' not in model.get('inputModalities',['text','image']):
-                self.show_failure('当前模型不支持图片，请选择支持图片的模型。',retry)
-                return False
-            try:
-                for picture in turn.pictures:
-                    _ = picture.png
-            except ChatError as exc:
-                self.show_failure(str(exc),retry)
-                return False
+        try:
+            pictures = tuple(picture for message in (turn,*turn.supplements) for picture in message.pictures)
+            self.validate_codex_pictures(chat,pictures)
+        except ChatError as exc:
+            self.show_failure(str(exc),retry)
+            return False
         if needs_project:
-            project = self.create_desktop_project()
+            project = self.create_managed_project()
             if project is None:
                 return False
             self.move_draft_to_project(chat,project)
@@ -1995,6 +2652,12 @@ class WorkspacePane(QWidget):
             self.codex.call('thread/resume' if chat.thread_id else 'thread/start',params,
                             lambda result,error: self.codex_thread_ready(run,result,error))
         return True
+
+    def validate_codex_pictures(self, chat, pictures):
+        if pictures and 'image' not in self.catalog_model(chat).get('inputModalities',['text','image']):
+            raise ChatError('当前模型不支持图片，请选择支持图片的模型。')
+        for picture in pictures:
+            _ = picture.png
 
     def chat_cwd(self, chat):
         return self.project_cwd(chat.item.parent())
@@ -2061,7 +2724,11 @@ class WorkspacePane(QWidget):
         if error or not thread_id:
             self.finish_codex(run,'failed',error or 'Codex 未返回会话编号，请重试。')
             return
+        new_thread = run.chat.thread_id is None
         run.chat.thread_id = thread_id
+        project = run.chat.item.parent()
+        if new_thread and self.project_path(project) in self.chat_order:
+            self.save_sidebar_order(project)
         if run.chat.model is None:
             run.chat.model = result.get('model')
         if run.chat.effort is None:
@@ -2105,16 +2772,9 @@ class WorkspacePane(QWidget):
                                                         'developer_instructions':None}}
         if run.plan_mode:
             options.update(approvalPolicy='never', approvalsReviewer='user')
-        inputs = [{'type':'text','text':turn.question,'text_elements':[]}]
         try:
-            for picture in turn.pictures:
-                key = picture.key.rsplit('-',1)[-1]
-                path = self.codex.media / (self.media_prefix(run.chat.thread_id) + key + '.png')
-                temporary = path.with_suffix('.tmp')
-                if not path.exists():
-                    temporary.write_bytes(picture.png)
-                    temporary.replace(path)
-                inputs.append({'type':'localImage','path':str(path)})
+            inputs = [value for message in (turn,*turn.supplements)
+                      for value in self.codex_input(run.chat.thread_id,message)]
         except OSError:
             self.finish_codex(run,'failed','无法保存要发送给 Codex 的截图，请重试。')
             return
@@ -2126,6 +2786,18 @@ class WorkspacePane(QWidget):
         self.codex.call('turn/start',{'threadId':run.chat.thread_id,'cwd':str(run.cwd),'input':inputs,
                                     **options,'sandboxPolicy':sandbox},
                         lambda result,error: self.codex_turn_started(run,result,error))
+
+    def codex_input(self, thread_id, message):
+        inputs = [{'type':'text','text':message.question,'text_elements':[]}]
+        for picture in message.pictures:
+            key = picture.key.rsplit('-',1)[-1]
+            path = self.codex.media / (self.media_prefix(thread_id) + key + '.png')
+            if not path.exists():
+                temporary = path.with_suffix('.tmp')
+                temporary.write_bytes(picture.png)
+                temporary.replace(path)
+            inputs.append({'type':'localImage','path':str(path)})
+        return inputs
 
     def codex_turn_started(self, run, result, error):
         if run.chat.request is not run:
@@ -2139,6 +2811,8 @@ class WorkspacePane(QWidget):
             run.chat.codex_used_plan_mode = run.plan_mode
             if run.stopping:
                 self.interrupt_codex(run)
+            elif run.chat is self.active_chat:
+                self.refresh_controls()
 
     @staticmethod
     def codex_turn_state(turn):
@@ -2249,20 +2923,41 @@ class WorkspacePane(QWidget):
     def show_next_question(self):
         if self.open_question is not None:
             return
-        for chat in self.chats.values():
-            run = chat.request
-            if run is None or run.stopping:
-                continue
-            for request_id, (method, params) in run.approvals.items():
-                if method == USER_INPUT_REQUEST and request_id not in self.question_prompted:
-                    self.show_codex_questions(run, request_id, params['questions'])
-                    return
+        run = self.request
+        if run is None or run.stopping:
+            return
+        for request_id, (method, params) in run.approvals.items():
+            if method == USER_INPUT_REQUEST and request_id not in self.question_prompted:
+                self.show_codex_questions(run, request_id, params['questions'])
+                return
 
     def update_approval_badge(self, run):
-        icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning) if run.approvals else QIcon()
-        run.chat.item.setIcon(0,icon)
+        self.refresh_chat_status(run.chat)
         if run.chat is self.active_chat:
             self.refresh_approval()
+
+    def animate_busy_chats(self):
+        self.busy_phase = not self.busy_phase
+        running = [chat for chat in self.chats.values() if chat.request]
+        if not running or not self.isVisible():
+            self.busy_timer.stop()
+        for chat in running:
+            self.refresh_chat_status(chat)
+
+    def refresh_chat_status(self, chat):
+        if chat.request and chat.request.approvals:
+            icon, status = self.waiting_feedback_icon, '等待用户反馈'
+        elif chat.request:
+            icon = tool_icon('<circle cx="12" cy="12" r="3"/>',COLORS['muted'] if self.busy_phase else COLORS['disabled'])
+            status = '正在运行'
+            if self.isVisible() and not self.busy_timer.isActive():
+                self.busy_timer.start()
+        elif chat.task_finished:
+            icon, status = self.task_finished_icon, '任务已完成'
+        else:
+            icon, status = QIcon(), ''
+        chat.item.setIcon(0, icon)
+        chat.item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, status)
 
     def refresh_approval(self):
         run = self.request
@@ -2326,47 +3021,62 @@ class WorkspacePane(QWidget):
     def show_codex_questions(self, run, request_id, questions):
         if self.open_question is not None:
             return
-        dialog = ProjectDialog(self, '回答 Codex 的问题', '提交')
+        dialog = ProjectDialog(self, questions[0]['question'], '提交')
+        dialog.heading.setWordWrap(True)
         dialog.setStyleSheet(dialog.styleSheet() + themed('''
             QFrame#projectDialogCard { background:$elevated; border:1px solid $border; border-radius:22px; }
-            QComboBox { color:$text; background:$surface; border:1px solid $gray;
-                        border-radius:10px; padding:7px 9px; }
+            QLineEdit { color:$text; background:$surface; border:1px solid $border;
+                border-radius:10px; padding:7px 9px; placeholder-text-color:$muted; }
+            QLineEdit:focus { border-color:$gray; }
+            QLineEdit:disabled { color:$disabled; background:$elevated; }
+            QWidget#codexQuestionChoices { background:$surface; border:1px solid $border; border-radius:10px; }
+            QLabel#codexOptionDescription { color:$muted; font-size:12px; }
+            QCheckBox { color:$text; spacing:7px; background:transparent; }
+            QScrollArea#codexQuestionScroll { border:0; background:transparent; }
+            QWidget#codexQuestionBody { background:transparent; }
+            QPushButton#projectDialogAction:disabled { color:$disabled; background:$selection; border-color:$border; }
         '''))
+        body = QWidget()
+        body.setObjectName('codexQuestionBody')
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(8)
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setObjectName('codexQuestionScroll')
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(body)
+        dialog.body.addWidget(scroll)
         fields = []
-        for question in questions:
-            label = QLabel(question['question'])
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setWordWrap(True)
-            dialog.body.addWidget(label)
-            choices = question.get('options') or []
-            if choices:
-                field = QComboBox()
-                field.addItems([choice['label'] for choice in choices])
-                for index, choice in enumerate(choices):
-                    field.setItemData(index, choice.get('description',''), Qt.ItemDataRole.ToolTipRole)
-                field.setPlaceholderText('选择答案')
-                field.setEditable(bool(question.get('isOther')))
-                field.setCurrentIndex(-1)
-                if field.isEditable():
-                    field.lineEdit().setPlaceholderText('选择或输入答案')
-                    field.lineEdit().setEchoMode(QLineEdit.EchoMode.Password if question.get('isSecret') else QLineEdit.EchoMode.Normal)
-                value = field.currentText
+        def validate():
+            dialog.confirm.setEnabled(all(read() for _, read in fields))
+
+        for index, question in enumerate(questions):
+            label = dialog.heading
+            if index:
+                label = QLabel(question['question'])
+                label.setTextFormat(Qt.TextFormat.PlainText)
+                label.setWordWrap(True)
+                label.setFont(emphasis_font())
+                body_layout.addWidget(label)
+            if question.get('options'):
+                field = CodexQuestionChoices(question)
+                field.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+                field.changed.connect(validate)
+                read = field.answers
             else:
-                field = QLineEdit()
+                field = QLineEdit(placeholderText='输入你的回答')
                 if question.get('isSecret'):
                     field.setEchoMode(QLineEdit.EchoMode.Password)
-                value = field.text
-            field.setAccessibleName(question['question'])
-            label.setBuddy(field)
-            dialog.body.addWidget(field)
-            fields.append((question['id'], value, field))
-        def validate():
-            dialog.confirm.setEnabled(all(value().strip() for _, value, _ in fields))
-        for _, _, field in fields:
-            if isinstance(field, QComboBox):
-                field.currentTextChanged.connect(validate)
-            else:
                 field.textChanged.connect(validate)
+                read = lambda field=field: [text] if (text := field.text().strip()) else []
+                label.setBuddy(field)
+            field.setAccessibleName(question['question'])
+            body_layout.addWidget(field)
+            fields.append((question['id'], read))
+        body.ensurePolished()
+        height = (body_layout.totalHeightForWidth(dialog.width() - 42) if body_layout.hasHeightForWidth()
+                  else body_layout.sizeHint().height())
+        scroll.setFixedHeight(min(height, max(120, dialog.screen().availableGeometry().height() - 160)))
         validate()
         self.question_prompted.add(request_id)
         self.open_question = dialog
@@ -2376,8 +3086,8 @@ class WorkspacePane(QWidget):
                 run.question_dialog = None
             self.open_question = None
             if result == QDialog.DialogCode.Accepted and request_id in run.approvals:
-                answers = {key:{'answers':[value().strip()]} for key, value, _ in fields}
-                if all(row['answers'][0] for row in answers.values()) and self.codex.answer_questions(request_id, answers):
+                answers = {key:{'answers':read()} for key, read in fields}
+                if all(row['answers'] for row in answers.values()) and self.codex.answer_questions(request_id, answers):
                     run.approvals.pop(request_id, None)
                     self.question_prompted.discard(request_id)
                     self.update_approval_badge(run)
@@ -2385,6 +3095,8 @@ class WorkspacePane(QWidget):
             QTimer.singleShot(0, self.show_next_question)
         dialog.finished.connect(finished)
         dialog.open()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def interrupt_codex(self, run):
         for request_id, (method, _) in tuple(run.approvals.items()):
@@ -2415,10 +3127,11 @@ class WorkspacePane(QWidget):
         run.approvals.clear()
         if run.question_dialog:
             run.question_dialog[1].reject()
-        self.update_approval_badge(run)
         run.turn.state = state
+        chat.task_finished = state == 'done'
+        self.update_approval_badge(run)
         if state == 'done':
-            self.task_completed.emit(chat.item.text(0))
+            self.task_completed.emit(run.turn.question)
         if error:
             chat.alert = error[:800]
             chat.failed_turn = run.turn
@@ -2455,3 +3168,4 @@ class WorkspacePane(QWidget):
 
     def render_history(self, force_bottom=False):
         self.history.render(self.turns,force_bottom)
+        self.update_artwork()

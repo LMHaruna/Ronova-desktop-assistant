@@ -659,6 +659,20 @@ class ExplorerDesktop:
             for pidl in parsed:
                 self.ole.CoTaskMemFree(pidl)
 
+    def shortcut_target(self, key):
+        pidl = self.items_by_name.get(key)
+        if not pidl:
+            return ''
+        link = self.item_ui_object(self.desktop_folder, (pidl,), 0, '000214f9-0000-0000-c000-000000000046')
+        try:
+            path = C.create_unicode_buffer(32768)
+            # SLGP_RAWPATH reads metadata without resolving or launching the target.
+            check(call(link, 3, HRESULT, (PTR, C.c_int, PTR, DWORD), path, len(path), None, 4),
+                  'IShellLinkW.GetPath')
+            return path.value
+        finally:
+            call(link, 2, W.ULONG, ())
+
     def shortcut_application_drop(self, folder, child, keys, owner):
         link = self.item_ui_object(folder, (child,), owner, '000214f9-0000-0000-c000-000000000046')  # IShellLinkW
         try:

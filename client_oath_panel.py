@@ -1,10 +1,17 @@
 """Local ceremony playback and atomic completion."""
 import time
+from client_motion import start_motion
 from PySide6.QtCore import QEvent, QPoint, QPropertyAnimation, QRect, QTimer, Qt
 from PySide6.QtWidgets import QDialog, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QWidget
 from client_oath_audio import OathSound
 from client_oath_video import OathVideoAssets as OathAssets, OathVideoScene as OathScene
 from client_theme import themed
+
+
+class OathStatus(QLabel):
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text))
 
 
 class OathDialog(QDialog):
@@ -21,6 +28,8 @@ class OathDialog(QDialog):
         self.setWindowFlags(Qt.WindowType.Dialog|Qt.WindowType.FramelessWindowHint)
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # These controls always sit on video; their white ink must survive theme changes.
+        self._ronova_fixed_theme=True
         self.setMinimumSize(900,560)
         if getattr(main,'desktop',False):
             area = QWidget.screen(main).availableGeometry()
@@ -29,14 +38,14 @@ class OathDialog(QDialog):
             self.setGeometry(bounds)
         else:
             self.setGeometry(QRect(main.mapToGlobal(QPoint(0,0)),main.size()))
-        self.setStyleSheet(themed('''QDialog{background:transparent;color:$surface;}
-            QLabel{background:transparent;color:$surface;}
-            QPushButton{background:$surface;color:$text;border:1px solid $gray;border-radius:9px;padding:4px 8px;}
-            QPushButton:hover{background:$selection;}
-            QPushButton:disabled{background:$elevated;color:$muted;}
-            QPushButton#oathPrimary{background:$primary;color:$surface;border-color:$primary;}
-            QPushButton#oathPrimary:hover{background:$primaryHover;border-color:$primaryHover;}
-            QPushButton#oathPrimary:disabled{background:$elevated;color:$muted;border-color:$gray;}'''))
+        self.setStyleSheet(themed('''QDialog{background:transparent;color:#FFFFFF;}
+            QLabel{background:transparent;color:#FFFFFF;}
+            QPushButton{background:rgba(24,24,28,185);color:#FFFFFF;border:1px solid rgba(255,255,255,45);border-radius:12px;padding:4px 8px;}
+            QPushButton:hover,QPushButton:focus{background:rgba(54,54,60,220);border-color:rgba(255,255,255,120);}
+            QPushButton:disabled{background:rgba(24,24,28,120);color:#AAAAAF;}
+            QPushButton#oathPrimary{background:$action;color:#FFFFFF;border-color:$action;}
+            QPushButton#oathPrimary:hover{background:$actionHover;border-color:$actionHover;}
+            QPushButton#oathPrimary:disabled{background:rgba(24,24,28,120);color:#AAAAAF;border-color:rgba(255,255,255,35);}'''))
         error=''
         try: self.assets=OathAssets(); self.assets_ready=True
         except RuntimeError as exc: error=str(exc)
@@ -44,9 +53,10 @@ class OathDialog(QDialog):
         self.content=QWidget(self); outer.addWidget(self.content)
         video_layout=QHBoxLayout(self.content); video_layout.setContentsMargins(0,0,0,0)
         self.scene=OathScene(self.assets); video_layout.addWidget(self.scene)
-        self.status=QLabel(error,self.scene); self.status.setWordWrap(True)
+        self.status=OathStatus(self.scene); self.status.setText(error); self.status.setWordWrap(True)
+        self.status._ronova_fixed_theme=True
         self.status.setAlignment(Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignBottom)
-        self.status.setStyleSheet(themed('font-size:13px;color:$surface;'))
+        self.status.setStyleSheet('font-size:13px;color:#FFFFFF;background:rgba(18,18,22,175);border-radius:10px;padding:10px;')
         self.primary=QPushButton('跳过动画',self.scene); self.primary.setObjectName('oathPrimary')
         self.secondary=QPushButton('取消仪式',self.scene)
         for button in (self.primary,self.secondary): button.setFixedSize(96,36)
@@ -54,7 +64,7 @@ class OathDialog(QDialog):
         self.scene.installEventFilter(self); self.layout_overlays()
         self.opacity=QGraphicsOpacityEffect(self.content); self.content.setGraphicsEffect(self.opacity)
         self.open_animation=QPropertyAnimation(self.opacity,b'opacity',self)
-        self.open_animation.setDuration(220); self.open_animation.setStartValue(0.0); self.open_animation.setEndValue(1.0); self.open_animation.start()
+        self.open_animation.setDuration(220); self.open_animation.setStartValue(0.0); self.open_animation.setEndValue(1.0); start_motion(self.open_animation)
         self.timer=QTimer(self); self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.refresh); self.timer.start(16)
         self.refresh()

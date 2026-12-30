@@ -1,5 +1,4 @@
-"""Render all five relationship states with isolated offline services."""
-import importlib.util
+"""Verify all five relationship states with isolated offline services."""
 import json
 import os
 from pathlib import Path
@@ -23,7 +22,7 @@ def main():
     app=QApplication([]); app.setQuitOnLastWindowClosed(False)
     output=Path(os.environ.get('RONOVA_PREVIEW_DIR',ROOT/'runtime/verification-records/relationship-portraits'))
     output.mkdir(parents=True,exist_ok=True)
-    checks=[]; layouts=[]; durations=[]
+    checks=[]; layouts=[]
     with tempfile.TemporaryDirectory() as directory, \
             patch('requests.sessions.Session.request',side_effect=AssertionError('live network forbidden')), \
             patch('voice_input.LiveMicrophone.start',side_effect=AssertionError('live microphone forbidden')), \
@@ -37,18 +36,11 @@ def main():
         try:
             window.show(); app.processEvents()
             controller.memory.save('我是客户端制作者','event')
-            baseline=ROOT/'baseline_client_scene.py'
-            if baseline.exists():
-                spec=importlib.util.spec_from_file_location('portrait_baseline_scene',baseline)
-                module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-                old=module.SceneAssets(ROOT)
-                assert old.foreground.toImage()==window.assets.portraits['acquaintance']['foreground'].toImage()
-                assert old.background.toImage()==window.assets.portraits['acquaintance']['background'].toImage()
-                checks.append('original acquaintance foreground and blurred background are pixel-identical')
             states=(('acquaintance',0,'相识'),('familiar',30,'熟悉'),('close',70,'亲密'),
                     ('bond',100,'羁绊'),('angry',-5,'生气'))
             for width,height in ((1280,802),(960,602)):
                 window.resize(width,height); app.processEvents()
+                initial=window.scene_cache()
                 for stage,score,label in states:
                     with controller.memory.connection:
                         controller.memory.connection.execute('UPDATE profile SET affinity=?,stage=?',(score,stage))
@@ -56,10 +48,8 @@ def main():
                         controller.memory.complete_oath(controller.memory.prepare_oath())
                     controller.memory.revision+=1
                     window.refresh()
-                    assert window.assets.stage==stage
-                    if window._portrait_transition_from is not None:
-                        window._portrait_transition_started=time.monotonic()-window._portrait_transition_duration-1
-                        window.animate_scene()
+                    assert controller.memory.profile()['stage']==stage
+                    assert window.scene_cache() is initial
                     app.processEvents()
                     image=window.grab()
                     assert image.save(str(output/('scene-'+stage+'-'+str(width)+'.png')))
@@ -69,11 +59,11 @@ def main():
                     layouts.append({'state':stage,'affinity':score,'width':width,'height':height,
                                     'dpr':window.devicePixelRatioF(),'image':str(output/('scene-'+stage+'-'+str(width)+'.png'))})
             checks.append('all five states preserve memory and control layout at both window sizes')
+            checks.append('all five states reuse the same scene background')
             window.resize(1280,802); app.processEvents()
             with controller.memory.connection:
                 controller.memory.connection.execute("UPDATE profile SET affinity=-5,stage='angry'")
             controller.memory.revision+=1; window.refresh()
-            window._portrait_transition_from=None
             window.overlay.open_page('settings')
             from PySide6.QtTest import QTest
             QTest.qWait(240)
@@ -86,14 +76,6 @@ def main():
             pane.choose_stage(); QTest.qWait(240)
             assert window.grab().save(str(output/'relationship-rules.png'))
             checks.append('phone page exposes signed score, negative meter and updated stage rules')
-            window.overlay.close_page(); QTest.qWait(240)
-            window.sync_portrait('close'); window.scene_cache()
-            for index in range(32):
-                window._portrait_transition_started=time.monotonic()-index/32*window._portrait_transition_duration
-                began=time.perf_counter()
-                window.grab()
-                durations.append((time.perf_counter()-began)*1000)
-            checks.append('transition uses cached static frames without any live audio or cloud calls')
             assert chat.calls==0 and not controller.call.active
             canvas=QImage(1280,429*((len(states)+1)//2),QImage.Format.Format_ARGB32_Premultiplied)
             canvas.fill(QColor('#111216'))
@@ -108,9 +90,8 @@ def main():
             painter.end(); assert canvas.save(str(output/'contact-sheet.png'))
         finally:
             controller.close().result(5); window.close(); app.processEvents()
-    durations.sort()
     report={'checks':checks,'layouts':layouts,'affinity_range':[-20,100],
-            'preload_ms':round(preload_ms,2),'transition_grab_p95_ms':round(durations[int(len(durations)*.95)],2),
+            'preload_ms':round(preload_ms,2),
             'cloud_requests':0,'physical_microphone_starts':0,'physical_playback_starts':0}
     (output/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     print(json.dumps(report,ensure_ascii=False))

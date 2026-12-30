@@ -13,9 +13,16 @@ from qwen_tts_next import TTS_NEXT
 @dataclass
 class Preferences:
     engine: str = 'qwen'
+    codex_model: str = 'gpt-6.2-sol'
+    codex_effort: str = 'low'
+    gpt_effort: str = 'none'
+    qwen_max_effort: str = 'none'
+    qwen4_max_effort: str = 'none'
+    deepseek_effort: str = 'none'
     gpt_tts_engine: str = 'indextts-2.5'
     deepseek_tts_engine: str = 'indextts-2.5'
     qwen_max_tts_engine: str = 'indextts-2.5'
+    qwen4_max_tts_engine: str = 'indextts-2.5'
     call_mode: str = 'speakers-aec'
     microphone: int | None = None
     speaker: int | None = None
@@ -25,11 +32,25 @@ class Preferences:
     proactive_text: bool = False
     proactive_calls: bool = False
     desktop_pinned: bool = True
+    organizer_start: bool = True
+    organizer_sort: bool = True
+    organizer_create: bool = True
+    organizer_align: bool = True
+    organizer_cloud: bool = False
     font_scale: int = 100
-    theme: str = 'light'
+    theme: str = 'dark'
+    animations: bool = True
+    avatar_size: int = 164
 
     def validate(self):
-        if self.engine not in ENGINES: raise ValueError('大模型选项无效')
+        if self.engine not in (*ENGINES,'codex'): raise ValueError('大模型选项无效')
+        if not isinstance(self.codex_model,str) or not self.codex_model.strip() or not isinstance(self.codex_effort,str):
+            raise ValueError('Codex 模型选项无效')
+        for field, allowed in (('gpt_effort',('none','low','medium','xhigh')),
+                               ('qwen_max_effort',('none','low','medium','xhigh')),
+                               ('qwen4_max_effort',('none','low','high','xhigh')),
+                               ('deepseek_effort',('none','low','high','max'))):
+            if getattr(self,field) not in allowed: raise ValueError('推理强度配置无效')
         for engine in VOICE_SETTINGS_ENGINES:
             if getattr(self,engine+'_tts_engine') not in ('indextts-2.5', TTS_NEXT):
                 raise ValueError('语音合成引擎无效')
@@ -43,8 +64,15 @@ class Preferences:
         if type(self.autoplay) is not bool: raise ValueError('自动播放配置无效')
         if type(self.start_on_login) is not bool: raise ValueError('开机自动启动配置无效')
         if type(self.desktop_pinned) is not bool: raise ValueError('桌面置顶配置无效')
+        if any(type(value) is not bool for value in (self.organizer_start, self.organizer_sort,
+                                                     self.organizer_create, self.organizer_align, self.organizer_cloud)):
+            raise ValueError('桌面整理开关无效')
         if type(self.font_scale) is not int or not 80 <= self.font_scale <= 130: raise ValueError('文字字号配置无效')
-        if self.theme not in ('light', 'dark'): raise ValueError('界面主题配置无效')
+        if self.theme not in ('light', 'dark', 'system'): raise ValueError('界面主题配置无效')
+        if type(self.animations) is not bool:
+            raise ValueError('界面开关无效')
+        if type(self.avatar_size) is not int or self.avatar_size not in (132,164,196):
+            raise ValueError('头像尺寸无效')
         if type(self.proactive_text) is not bool or type(self.proactive_calls) is not bool:
             raise ValueError('主动回应开关无效')
         return self
@@ -91,7 +119,7 @@ class HistoryStore:
         self.connection.commit()
 
     def begin(self, generation, backend, text, source='text', retry_id=None):
-        if backend not in ENGINES or (not text.strip() and source!='incoming'): raise ValueError('历史话轮无效')
+        if backend not in (*ENGINES,'codex') or (not text.strip() and source!='incoming'): raise ValueError('历史话轮无效')
         with self.lock, self.connection:
             if retry_id:
                 existing = self.connection.execute('SELECT state FROM turns WHERE id=?',(retry_id,)).fetchone()

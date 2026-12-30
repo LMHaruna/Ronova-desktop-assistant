@@ -39,7 +39,7 @@ class WorkspaceCaptureTests(unittest.TestCase):
         preview = marked_image(original,marks)
         picture = Picture(original,marks)
         self.assertEqual(original.pixelColor(105,70).name(),'#194073')
-        self.assertEqual(preview.pixelColor(105,70).name(),'#8b1015')
+        self.assertEqual(preview.pixelColor(105,70).name(),QColor(marks[0].color).name())
         self.assertEqual(QImage.fromData(picture.png,'PNG').convertToFormat(preview.format()),preview)
         self.assertIs(picture.png,picture.png)
 

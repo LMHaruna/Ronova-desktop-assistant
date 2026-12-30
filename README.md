@@ -1,79 +1,57 @@
-# Ronova-desktop-assistant
+# 若娜瓦桌面助手 · Ronova 0.3.0
 
-若娜瓦桌面助手是一个面向 Windows 的个人桌面应用。桌面头像提供陪伴聊天、Codex 工作区、截图、桌面整理和设置入口。鼠标悬停可展开菜单，左键点击头像可短暂查看 CPU 占用率、GPU 占用率及温度、系统内存占用。符合采集条件时也会显示游戏帧率。
+若娜瓦是面向 Windows x64 的桌面助手。点击桌面头像，可打开陪伴聊天、Codex 工作区、桌面整理、截图或设置。
 
-[下载 Windows 运行包](https://github.com/LMHaruna/Ronova-desktop-assistant/releases) · [快速开始](#快速开始) · [从源码维护](#从源码维护)
+[Windows 下载](https://github.com/LMHaruna/Ronova-desktop-assistant/releases) · [发布说明](RELEASE_NOTES.md) · [反馈问题](https://github.com/LMHaruna/Ronova-desktop-assistant/issues)
 
-![若娜瓦桌面头像和功能入口](docs/screenshots/desktop-launcher.png)
+![桌面头像和功能入口](docs/screenshots/desktop-launcher.png)
 
-## 快速开始
+## 安装与登录
 
-### v0.2.1 在线安装
+1. 在 GitHub Releases 选择所需版本，下载对应的 `Ronova-Setup.exe`。建议预留至少 **45 GiB**，并确保 Windows x64 能访问 GitHub 和运行 .NET Framework 4.8。
+2. 双击安装器，选择空目录。安装器会下载、校验并解压资源。下载中断后，可使用同一安装目录重试。
+3. 启动 `Ronova.exe`。在「设置 → 大模型 → ChatGPT」登录账号。工作区与陪伴聊天共用该登录。在 ChatGPT 卡片中选择聊天模型和推理强度后即可开始聊天。
 
-1. 在 Windows x64 上下载并双击 `Ronova-Setup.exe`，选择空目录安装。建议预留至少 **45 GiB**。[下载安装器](https://github.com/LMHaruna/Ronova-desktop-assistant/releases/download/v0.2.1/Ronova-Setup.exe)
-2. 安装器会自动下载和校验资源分卷，解压并配置随包的 Python 环境。下载中断后，使用同一安装目录重试可续传。
-3. 安装完成后运行 `Ronova.exe`。陪伴聊天在「设置 → 大模型」配置服务商 API Key。Codex 工作区使用本机已安装的 Codex 客户端或 CLI，并在同一页的 Codex 区域登录 ChatGPT。
+通过 ChatGPT 登录使用 Codex 聊天无需配置 API Key。聊天、记忆分析和主动联系会使用 Codex 额度。可选的千问与 DeepSeek 模型按各自的服务配置使用。千问实时语音需要千问密钥和相应服务权限。
 
-## 陪伴系统
+## 陪伴聊天与语音
 
-- **聊天与通话** · 支持文字和麦克风输入、重播回复、语音通话及静态立绘通话。接听来电后才启用麦克风。文字模型与语音引擎可按设置组合。
-- **长期记忆** · 自动提炼有效记忆，在设置中汇总为一段文字。可以用自然语言更正或删除记忆。关系、好感度与誓约在陪伴系统中管理。
-- **主动回应** · 主动文字和主动来电可分别启用，默认为关闭。主动回应会结合近期对话，跳过已说过的内容。开启自动播放时可朗读主动文字。
+- 支持文字、麦克风输入、语音通话和静态立绘通话。语音识别在本机运行。
+- Codex 聊天可用本地 IndexTTS-2.5 朗读最终回复。开启自动播放即可在文字聊天中听到语音。
+- 支持聊天记录、长期记忆和关系阶段。可在记忆设置中用自然语言更正或删除记忆。主动文字和主动来电可分别开启。
 
-![陪伴系统演示对话](docs/screenshots/companion-chat.png)
-
-| 功能 | 使用条件 |
-| --- | --- |
-| 陪伴对话 | 联网及所选服务商的 API Key。模型调用和记忆整理可能产生费用。 |
-| 实时语音 | 千问实时 Plus 和 Flash 使用各自的服务配置。使用复刻音色需要账号有对应模型的音色权限。 |
-| 文字模型的语音回复 | 可按支持情况选用本地 IndexTTS-2.5 或云端千问 TTS Next。本地合成可使用 NVIDIA CUDA 加速。 |
-| 语音输入 | 麦克风和输出设备。客户端的中文语音识别在本机运行。 |
+![陪伴聊天](docs/screenshots/companion-chat.png)
 
 ## Codex 工作区
 
-在「若娜瓦加班区」选择项目目录和对话，可设置模型、推理强度、计划模式及命令审批方式。Codex 请求选择或补充信息时会弹出输入框。任务执行状态显示在回复下方，成功完成时桌面头像会提示。
+在「若娜瓦加班区」选择项目目录和会话，可切换模型、推理强度和审批方式。工作区支持修改已发送消息后从该处继续，也可展开查看修改的文件。
 
-- 将标题栏拖到屏幕右侧，可先查看吸附轮廓，松手后窗口占当前屏幕可用宽度的四分之一。点击侧边黑条收起或展开，向左拖动标题栏可恢复浮动窗口。
-- 若本轮生成了预览图，下方预览会自动展开。点击回复中的本地图片预览链接也可打开对应图像。双击预览图可标记并将副本加入待发送附件。
-- 支持麦克风转写、回复朗读、截图附件和上下文压缩。用户提交的工作区内容发给 Codex，陪伴记忆由本机的陪伴系统独立管理。
-- 可在工作区查看自行添加的本机扩展，MCP 和 Skills 分别放在项目的 `Extensions/MCP` 和 `Extensions/Skills`。
+标题栏拖到屏幕右侧可吸附，点击侧边条可折叠或展开。预览区可查看图片、代码、PDF 和支持的文档。截图支持多选区，可在发送前加画笔、文字和形状标记。可通过 `Extensions/MCP` 和 `Extensions/Skills` 添加本机扩展。
 
-![加班区的浮动工作区示例](docs/screenshots/codex-workspace.png)
+![Codex 工作区](docs/screenshots/codex-workspace.png)
 
-## 截图与桌面整理
+## 桌面整理与游戏性能
 
-区域截图支持多选区，按空格保留选区并继续选择，按 Enter 确认。双击截图附件可使用画笔、文字、形状和橡皮标记，完成后图片会加入聊天草稿。
+- **桌面整理**可随 Ronova 启动。分区可自行新建和改名，新文件优先匹配已有分区，再结合文件名、格式和本地语义模型归类。支持自动创建分区和靠左对齐。手动移出分区的图标会保留在桌面。千问辅助默认关闭，开启后可能将文件名和分区名发送给千问。
+- **游戏模式**在识别到游戏窗口时隐藏桌面头像，在游戏所在屏幕左上角显示显卡占用、显卡温度、内存占用和 FPS。支持识别 Steam、Epic、GOG 以及部分独立安装的游戏。FPS 由 Intel PresentMon 采集，无法读取的指标显示「—」。
 
-![工作区截图标记工具](docs/screenshots/screenshot-markup.png)
+![桌面整理分区](docs/screenshots/desktop-organizer.png)
 
-「桌面整理」在 Windows 桌面上创建可移动和调整大小的分区。可对原生桌面图标排序、跨分区拖动或移回桌面，退出桌面整理后恢复原生图标视图。
+## 本机数据
 
-![使用演示文件的桌面整理分区](docs/screenshots/desktop-organizer.png)
+`data/` 保存陪伴聊天、记忆和桌面分区配置。Windows 用户的 `%LOCALAPPDATA%\Ronova` 保存模型凭据和 Ronova 使用的 Codex 登录与会话。个人数据和本机插件、技能适合单独备份。
 
-## 设置与本机数据
+## 源码维护与打包
 
-可从设置调整开机启动、头像置顶、设备、字体和主题。关闭窗口后客户端仍可在托盘运行，从托盘选择「退出」可结束程序。
-
-项目内的 `data/` 保存陪伴聊天、记忆、来电与桌面整理配置。模型密钥由 Windows 用户级加密存储管理。分享源码或构建发布包时应使用示例配置，个人数据和本机扩展适合单独备份。
-
-![桌面助手设置界面](docs/screenshots/settings.png)
-
-## 从源码维护
-
-已有完整运行时的开发目录可通过 `维护工具.cmd` 检查环境或运行回归测试。修复依赖前先从系统托盘退出客户端。
+以下命令适用于已有完整运行时的开发目录。检查依赖前请从托盘退出 Ronova。
 
 ```powershell
 .\维护工具.cmd verify-runtime --quick
 .\维护工具.cmd test
+.\scripts\run-python.cmd .\scripts\audit_github_release.py
+.\scripts\run-python.cmd .\scripts\build_desktop_package.py .\dist\Ronova-0.3.0-Windows-x64-Offline
 ```
 
-准备好模型、内置 Python、离线依赖和 PresentMon 后，可构建 Windows 离线发布目录。脚本按清单收集文件、构建启动 EXE 并写入校验清单。发布目录和压缩分卷通过 GitHub Releases 分发。
+打包脚本按清单复制源码、资源和运行时。在线安装器需要将上面的目录原名打成 ZIP，再用 `scripts/build_online_installer.py --github-repo` 生成安装器、分卷和校验清单。提交前请复查隐私扫描结果及实际提交的文件。
 
-```powershell
-.\scripts\run-python.cmd .\scripts\download_presentmon.py
-.\scripts\run-python.cmd .\scripts\build_desktop_package.py .\dist\Ronova-Windows-x64-Offline
-```
-
-帧率显示依赖 Intel PresentMon。在识别到可采集的游戏时才显示游戏 FPS。部分 Windows 配置需要相应的性能日志权限。第三方组件、字体和语音模型适用其各自的许可。[第三方组件许可与声明](THIRD_PARTY_NOTICES.md)
-
-如需构建在线安装器，可将离线发布目录打成 ZIP，再用 `scripts/build_online_installer.py` 的 `--github-repo` 选项生成 EXE、资源分卷和校验清单。
+[第三方组件许可与声明](THIRD_PARTY_NOTICES.md)

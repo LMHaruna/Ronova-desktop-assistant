@@ -40,6 +40,9 @@ class SemanticAnalyzer:
     def __init__(self, backend, config, client=None, lore=None):
         self.backend=backend
         self.lore=lore
+        if backend=='codex' and client is None:
+            from client_codex_chat import CodexChat
+            client = CodexChat(config)
         self.client=client or (QwenRealtime(config=config,instructions=ANALYSIS_PROMPT) if backend in REALTIME_ENGINES else ChatClient(config=config))
         self.client.history=[{'role':'system','content':ANALYSIS_PROMPT}]
         self.client.context_provider=None

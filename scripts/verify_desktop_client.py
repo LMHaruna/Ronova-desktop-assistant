@@ -44,6 +44,8 @@ def main():
         assert capture.pixelColor(px,py).name()=='#080b0d', 'top camera block is missing'
     with tempfile.TemporaryDirectory() as temporary, \
             patch('requests.sessions.Session.request',side_effect=AssertionError('live network forbidden')), \
+            patch('qwen_voice_clone.VoiceEnrollment.find_ready_ronova_voice',
+                  side_effect=lambda model,preferred='':model+'-ronova-test'), \
             patch('voice_input.LiveMicrophone.start',side_effect=AssertionError('live microphone forbidden')), \
             patch('client_models.environment',return_value='ui-fixture-api-key'):
         router,chat,voice=fake_router()
@@ -300,12 +302,16 @@ def main():
                     wait(lambda:getattr(controller.preferences,field)==expected and settings.pending is None)
                 settings.stack.setCurrentWidget(settings.root); click(settings.engine)
                 app.processEvents(); QTest.qWait(80)
-                assert len(settings.selection_buttons)==5 and settings.expanded_model is None
+                assert len(settings.selection_buttons)==6 and settings.expanded_model is None
                 assert all(detail.height()==0 and not detail.isVisible() for detail in settings.model_details.values())
                 assert all(not edit.isVisible() for inputs in settings.model_fields.values() for edit in inputs.values())
-                assert all(row.isVisible() for row in settings.selection_buttons)
+                assert all(not row.isVisible() for row in settings.selection_buttons)
                 assert window.grab().save(str(directory/'models-collapsed.png'))
-                checks.append('model page displays five models with synthesis options nested in text-model cards')
+                for provider in ('qwen','deepseek'):
+                    click(settings.provider_rows[provider])
+                    wait(settings.provider_key_fields[provider].isVisible)
+                assert all(row.isVisible() for row in settings.selection_buttons)
+                checks.append('the collapsed provider cards reveal their own models and credentials')
                 flash_row = next(row for row in settings.model_rows if row.property('choice')=='gpt')
                 qwen_detail=settings.model_details['qwen']; second_y=flash_row.mapTo(settings.selector,flash_row.rect().topLeft()).y()
                 click(settings.selection_buttons[0]); QTest.qWait(85)
@@ -315,15 +321,15 @@ def main():
                 assert window.grab().save(str(directory/'models-expanding.png'))
                 wait(lambda:qwen_detail.get_reveal()==1 and settings.pending is None)
                 checks.append('model details slide downward through intermediate heights and rotate the disclosure icon')
-                draft=settings.model_fields['qwen']['api_key']; prior_key=draft.text(); draft.setText('fixture-draft-key')
+                draft=settings.provider_key_fields['qwen']; prior_key=draft.text(); draft.setText('fixture-draft-key')
                 click(settings.selection_buttons[0]); QTest.qWait(70)
                 assert 0<qwen_detail.get_reveal()<1
                 click(settings.selection_buttons[0]); wait(lambda:qwen_detail.get_reveal()==1)
                 assert draft.text()=='fixture-draft-key'; draft.setText(prior_key); draft.setCursorPosition(0)
                 checks.append('rapid collapse and reopen reverses the animation without losing an edited draft')
-                draft.setFocus(); click(settings.selection_buttons[0]); wait(lambda:not qwen_detail.isVisible())
-                assert qwen_detail.height()==0 and not draft.isVisible() and not draft.hasFocus()
-                checks.append('collapsed model fields are hidden and cannot retain keyboard focus')
+                click(settings.selection_buttons[0]); wait(lambda:not qwen_detail.isVisible())
+                assert qwen_detail.height()==0 and draft.isVisible()
+                checks.append('collapsing a model keeps the central credential field available')
                 click(flash_row)
                 wait(lambda:controller.preferences.engine=='gpt' and settings.pending is None)
                 wait(lambda:settings.model_details['gpt'].get_reveal()==1)
@@ -338,16 +344,12 @@ def main():
                 wait(lambda:qwen_detail.get_reveal()==1)
                 checks.append('model selection and foldout also work through keyboard activation')
                 from PySide6.QtWidgets import QLineEdit,QScrollArea
-                assert set(settings.model_fields)=={'qwen','qwen_flash','gpt','deepseek','qwen_max'}
-                for engine,inputs in settings.model_fields.items():
-                    assert set(inputs)=={'api_key'}
-                    assert inputs['api_key'].echoMode()==QLineEdit.EchoMode.Password
-                    if engine in ('qwen','gpt','deepseek'):
-                        assert inputs['api_key'].text()=='ui-fixture-api-key'
-                        assert inputs['api_key'].displayText()!=inputs['api_key'].text()
-                    assert all(edit.height()>=37 for edit in inputs.values())
-                assert all(edit.isVisible() and edit.isEnabled() for edit in settings.model_fields['qwen'].values())
-                assert all(not edit.isVisible() and not edit.isEnabled() for edit in settings.model_fields['gpt'].values())
+                assert set(settings.provider_key_fields)=={'qwen','deepseek'}
+                for edit in settings.provider_key_fields.values():
+                    assert edit.echoMode()==QLineEdit.EchoMode.Password
+                    assert edit.text()=='ui-fixture-api-key'
+                    assert edit.displayText()!=edit.text()
+                    assert edit.height()>=37 and edit.isVisible() and edit.isEnabled()
                 assert controller.models.snapshot()['gpt'].model=='qwen3.8-flash'
                 assert controller.models.snapshot()['gpt'].url.endswith('/chat/completions')
                 checks.append('model cards show actual model IDs and mask API keys')
@@ -356,6 +358,7 @@ def main():
                 assert settings.model_rows[2].title.text()=='deepseek-flash'
                 assert settings.model_rows[3].title.text()=='qwen3.8-flash'
                 assert settings.model_rows[4].title.text()=='qwen3.8-max'
+                assert settings.model_rows[5].title.text()=='qwen4-max'
                 scroll=settings.selector.findChild(QScrollArea)
                 scroll.verticalScrollBar().setValue(0); app.processEvents()
                 assert window.grab().save(str(directory/'models-qwen.png'))
@@ -363,34 +366,31 @@ def main():
                 scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum()); app.processEvents()
                 assert window.grab().save(str(directory/'models-gpt.png'))
                 calls=chat.calls
-                gpt=settings.model_fields['gpt']
+                qwen_key=settings.provider_key_fields['qwen']
                 prior_profile=controller.models.snapshot()['gpt']
-                gpt['api_key'].setText('ui-customer-gpt-key'); click(settings.model_save_buttons['gpt'])
+                qwen_key.setText('ui-customer-qwen-key'); click(settings.provider_key_buttons['qwen'])
                 wait(lambda:settings.pending is None)
                 assert controller.router.selected=='gpt'
                 assert controller.router.backends['gpt'][0].config is not None, settings.status_label.text()+' / '+controller.snapshot()['message']
-                assert controller.router.backends['gpt'][0].config.key()=='ui-customer-gpt-key'
+                assert controller.router.backends['gpt'][0].config.key()=='ui-customer-qwen-key'
                 saved_profile=controller.models.snapshot()['gpt']
                 assert (saved_profile.model,saved_profile.url)==(prior_profile.model,prior_profile.url)
                 assert controller.router.backends['gpt'][0].config.model==saved_profile.model
                 assert controller.router.backends['gpt'][0].config.endpoint()==saved_profile.url
                 assert flash_row.value.text()=='✓'
-                assert 'ui-customer-gpt-key' not in controller.models.path.read_bytes().decode('latin1')
-                checks.append('qwen3.8-flash saves its key while retaining the built-in model and URL, with no network request')
+                assert 'ui-customer-qwen-key' not in controller.models.path.read_bytes().decode('latin1')
+                checks.append('the shared Qwen key updates the text backend in place and is encrypted at rest')
                 click(settings.selection_buttons[0]); wait(lambda:settings.pending is None and qwen_detail.get_reveal()==1)
-                qwen=settings.model_fields['qwen']
-                qwen['api_key'].setText('ui-customer-qwen-key')
-                click(settings.model_save_buttons['qwen']); wait(lambda:settings.pending is None)
                 assert controller.router.selected=='qwen'
                 assert chat.config is voice.config and chat.config.key()=='ui-customer-qwen-key'
                 assert chat.config.model==controller.models.presets['qwen'].model
                 assert chat.config.url==controller.models.presets['qwen'].url
                 assert chat.calls==calls and not controller.call.active
-                checks.append('save-and-use applies the built-in Qwen model and URL plus customer key to dialogue and replay without network or capture')
-                qwen['api_key'].clear(); click(settings.model_save_buttons['qwen']); wait(lambda:settings.pending is None)
+                checks.append('the realtime Qwen backend uses the same key without changing its endpoint or starting capture')
+                qwen_key.clear(); click(settings.provider_key_buttons['qwen']); wait(lambda:settings.pending is None)
                 assert controller.models.snapshot()['qwen'].api_key=='ui-customer-qwen-key'
-                assert settings.status_label.text()=='保存未完成，请检查输入'
-                qwen['api_key'].setText('ui-customer-qwen-key')
+                assert settings.provider_key_status['qwen'].text()=='请填写 API Key'
+                qwen_key.setText('ui-customer-qwen-key')
                 checks.append('invalid model draft stays editable and preserves the last saved customer credential')
                 settings.stack.setCurrentWidget(settings.root)
                 click(settings.engine)

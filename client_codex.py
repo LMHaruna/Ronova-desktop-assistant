@@ -11,6 +11,9 @@ from PySide6.QtGui import QDesktopServices
 
 
 def codex_executable():
+    bundled = Path(__file__).resolve().parent / 'runtime/codex' / ('codex.exe' if sys.platform == 'win32' else 'codex')
+    if bundled.is_file():
+        return str(bundled)
     executable = shutil.which('codex.exe' if sys.platform == 'win32' else 'codex')
     if sys.platform != 'win32':
         return executable
@@ -66,6 +69,7 @@ class CodexAppServer(QObject):
         self.account = None
         self.login_id = None
         self.login_busy = False
+        self.login_requested = False
         self.message = ''
         self.buffer = b''
         self.sequence = 0
@@ -85,7 +89,7 @@ class CodexAppServer(QObject):
             return
         executable = codex_executable()
         if not executable:
-            self.fail('找不到 Codex。请安装 Codex 桌面客户端，或将 Codex CLI 可执行文件加入 PATH。')
+            self.fail('缺少账号登录组件，请修复或重新安装若娜瓦。')
             return
         try:
             self.default_cwd.mkdir(parents=True, exist_ok=True)
@@ -122,6 +126,9 @@ class CodexAppServer(QObject):
         self.connected = True
         self.read_account()
         self.ready.emit()
+        if self.login_requested:
+            self.login_requested = False
+            self.login()
 
     def send(self, message):
         if self.process.state() != QProcess.ProcessState.Running:
@@ -133,7 +140,8 @@ class CodexAppServer(QObject):
             return False
         return True
 
-    def call(self, method, params, callback, *, handshake=False, disconnect_on_timeout=True):
+    def call(self, method, params, callback, *, handshake=False, disconnect_on_timeout=True,
+             timeout_error='等待 Codex 额度响应超时。'):
         if self.closing or not (self.connected or handshake):
             callback({}, self.message or 'Codex 正在连接，请稍后重试。')
             return
@@ -143,18 +151,18 @@ class CodexAppServer(QObject):
         if disconnect_on_timeout:
             timer.timeout.connect(lambda: self.fail('等待 Codex 响应超时，请重新连接。'))
         else:
-            timer.timeout.connect(lambda: self.expire(request_id))
+            timer.timeout.connect(lambda: self.expire(request_id, timeout_error))
         self.pending[request_id] = (callback, timer)
         timer.start()
         self.send({'id': request_id, 'method': method, 'params': params})
 
-    def expire(self, request_id):
+    def expire(self, request_id, error):
         pending = self.pending.pop(request_id,None)
         if pending is None:
             return
         callback,timer = pending
         timer.deleteLater()
-        callback({},'等待 Codex 额度响应超时。')
+        callback({},error)
 
     def read_messages(self):
         self.buffer += bytes(self.process.readAllStandardOutput())
@@ -201,7 +209,10 @@ class CodexAppServer(QObject):
         self.account_changed.emit()
 
     def login(self):
-        if not self.connected or self.login_busy:
+        if self.login_busy:
+            return
+        if not self.connected:
+            self.login_requested = True
             self.start()
             return
         self.login_busy = True
@@ -260,7 +271,7 @@ class CodexAppServer(QObject):
 
     def process_error(self, _error):
         if not self.closing and not self.message:
-            self.fail('无法启动或连接本机 Codex，请检查 Codex CLI 是否可运行。')
+            self.fail('账号登录组件启动失败，请重试或修复若娜瓦。')
 
     def fail(self, message):
         if self.closing or self.failing:
@@ -269,6 +280,7 @@ class CodexAppServer(QObject):
         self.connected = False
         self.account = self.login_id = None
         self.login_busy = False
+        self.login_requested = False
         self.message = message
         self.loaded.clear()
         pending, self.pending = self.pending, {}

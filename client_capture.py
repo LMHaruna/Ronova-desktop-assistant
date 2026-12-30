@@ -74,12 +74,12 @@ class SelectionOverlay(QWidget):
         self.toolbar = QFrame(self)
         self.toolbar.setObjectName('captureToolbar')
         self.toolbar.setStyleSheet(themed('''
-            QFrame#captureToolbar { background:$surface; border:1px solid $border; border-radius:10px; }
+            QFrame#captureToolbar { background:$surface; border:1px solid $border; border-radius:14px; }
             QLabel { color:$text; font-size:12px; }
-            QPushButton { background:$elevated; border:0; border-radius:5px; padding:0; }
+            QPushButton { background:$elevated; border:0; border-radius:8px; padding:0; }
             QPushButton:hover { background:$selection; }
-            QPushButton#confirmCapture { background:$primary; }
-            QPushButton#confirmCapture:hover { background:$primaryHover; }
+            QPushButton#confirmCapture { background:$action; }
+            QPushButton#confirmCapture:hover { background:$actionHover; }
         '''))
         row = QHBoxLayout(self.toolbar); row.setContentsMargins(9,6,9,6); row.setSpacing(6)
         self.caption = QLabel(); row.addWidget(self.caption)
@@ -92,7 +92,7 @@ class SelectionOverlay(QWidget):
             button = QPushButton(tool_icon(glyph, color), '')
             button.setObjectName(name)
             button.setAccessibleName(label); button.setToolTip(label)
-            button.setFixedSize(28,28); button.setIconSize(QSize(18,18))
+            button.setFixedSize(32,32); button.setIconSize(QSize(18,18))
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(action); row.addWidget(button)

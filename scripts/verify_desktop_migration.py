@@ -50,7 +50,7 @@ def main():
     for name in ('corpora/cmudict.zip','taggers/averaged_perceptron_tagger.zip','taggers/averaged_perceptron_tagger_eng'):
         nltk.data.find(name)
     report={'passed':True,'python':sys.version.split()[0],'versions':versions,'knowledge_chunks':len(lore.chunks),
-            'knowledge_stage':lore.stage,'portrait_states':list(assets.portraits),'assets':len(assets.manifest['assets']),
+            'knowledge_stage':lore.stage,'assets':len(assets.manifest['assets']),
             'cloud_requests':0,'microphone_started':False,'physical_playback':False,'voice_warmup':None}
     if not args.quick:
         result=subprocess.run([sys.executable,str(ROOT/'client_app.py'),'--check'],cwd=ROOT,

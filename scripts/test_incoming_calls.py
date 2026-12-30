@@ -502,8 +502,8 @@ class IncomingUiTests(IncomingBase):
         self.assertTrue(any('大量 Token' in label.text() for label in pane.call_page.findChildren(QLabel)))
         for width,height in ((960,602),(1280,802),(1600,1000)):
             self.window.resize(width,height); self.app.processEvents()
-            self.assertEqual(self.window.overlay.surface.width(),328)
-            self.assertEqual(pane.call_page.width(),328)
+            self.assertEqual(self.window.overlay.surface.width(),self.window.overlay.viewport().width())
+            self.assertEqual(pane.call_page.width(),self.window.overlay.surface.width())
         self.window.resize(1280,802); self.app.processEvents()
         self.click(pane.proactive_text)
         self.wait_for(lambda:self.controller.preferences.proactive_text)
@@ -517,6 +517,8 @@ class IncomingUiTests(IncomingBase):
         self.assertIs(pane.stack.currentWidget(),pane.root)
 
     def test_chat_and_settings_share_clock_battery_signal_and_camera(self):
+        # The pixel assertions below describe the light status bar, independent of the default theme.
+        self.window.apply_theme('light')
         QTest.qWait(300)
         with patch('client_scene.phone_clock',return_value='07:21'):
             for width,height in ((960,602),(1280,802),(1600,1000)):
@@ -539,7 +541,8 @@ class IncomingUiTests(IncomingBase):
                     top=round((self.window.offset_y+by*self.window.scale)*dpr)
                     right=left+round(bw*self.window.scale*dpr); end=top+round(bh*self.window.scale*dpr)
                     return max(py for py in range(top,end) if any(max(chat.pixelColor(px,py).getRgb()[:3])<120 for px in range(left,right)))
-                self.assertLessEqual(abs(bottom((835,103,70,25))-bottom((1067,99,54,26))),1)
+                self.assertLessEqual(abs(bottom((835,103,70,25))-bottom((1067,99,54,26))),1,
+                                     (width,height,bottom((835,103,70,25)),bottom((1067,99,54,26))))
             self.window.resize(1280,802); self.window.text(); QTest.qWait(300)
             preview=Path(os.environ.get('RONOVA_PREVIEW_DIR',str(CODE/'verification'))); preview.mkdir(parents=True,exist_ok=True)
             self.window.grab().save(str(preview/'chat-status-bar.png'))
@@ -570,7 +573,13 @@ class IncomingUiTests(IncomingBase):
             self.window.grab()
             self.assertIn('正在聆听',[call.args[1] for call in label.call_args_list])
 
-    def test_voice_call_button_is_green_and_status_follows_chat(self):
+    def test_voice_call_controls_are_neutral_and_status_follows_chat(self):
+        from PySide6.QtGui import QColor
+        from client_theme import COLORS
+        foreground=QColor(COLORS['elevated']); background=QColor(COLORS['background'])
+        expected=[round((front*195+back*60)/255) for front,back in zip(foreground.getRgb()[:3],background.getRgb()[:3])]
+        def assert_neutral(color):
+            for actual,wanted in zip(color.getRgb()[:3],expected): self.assertAlmostEqual(actual,wanted,delta=2)
         self.window.open_call(); QTest.qWait(300)
         with patch.object(self.window,'label',wraps=self.window.label) as label:
             self.window.grab()
@@ -581,16 +590,16 @@ class IncomingUiTests(IncomingBase):
         for size in ((960,602),(1280,802),(1600,1000)):
             self.window.resize(*size); self.app.processEvents(); image=self.window.grab().toImage(); dpr=self.window.devicePixelRatioF()
             x=round((self.window.offset_x+846*self.window.scale)*dpr); y=round((self.window.offset_y+690*self.window.scale)*dpr)
-            self.assertEqual(image.pixelColor(x,y).name(),'#37aa7a')
+            assert_neutral(image.pixelColor(x,y))
         self.controller.start_call().result(3); self.window.refresh()
         self.assertEqual(self.window.settings_pane.profile_status.text(),'陪你聊天')
         self.controller.mute().result(3); self.window.refresh(); image=self.window.grab().toImage()
-        self.assertEqual(image.pixelColor(x,y).name(),'#37aa7a')
+        assert_neutral(image.pixelColor(x,y))
         self.controller.end_call().result(3); self.window.refresh()
         self.assertNotEqual(self.window.settings_pane.profile_status.text(),'陪你聊天')
         self.window.resize(1280,802); self.app.processEvents()
         preview=Path(os.environ.get('RONOVA_PREVIEW_DIR',str(CODE/'verification'))); preview.mkdir(parents=True,exist_ok=True)
-        self.window.grab().save(str(preview/'call-green-button.png'))
+        self.window.grab().save(str(preview/'call-controls.png'))
         self.assertFalse(any('若娜瓦声线' in label.text() for label in self.window.settings_pane.root.findChildren(QLabel)))
     def test_phone_incoming_resize_accept_decline_and_camera(self):
         self.ring(); self.window.refresh()

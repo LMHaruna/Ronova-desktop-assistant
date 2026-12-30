@@ -39,7 +39,11 @@ message 为最多 200 字的角色消息。call 的 reason 最多 40 字，openi
 
 class CallPlanner:
     def __init__(self, backend, config):
-        self.client = QwenRealtime(config=config, instructions=DECISION_PROMPT) if backend in REALTIME_ENGINES else ChatClient(config=config)
+        if backend=='codex':
+            from client_codex_chat import CodexChat
+            self.client = CodexChat(config)
+        else:
+            self.client = QwenRealtime(config=config, instructions=DECISION_PROMPT) if backend in REALTIME_ENGINES else ChatClient(config=config)
         self.client.history[0]['content'] = SYSTEM_PROMPT+'\n\n'+DECISION_PROMPT
         self.backend = backend
 
@@ -481,7 +485,8 @@ class IncomingCalls:
         def decide():
             context = self.context(source,message,backend,actions,now,profile)
             if cancel.is_set(): return None
-            client = self.factory(backend,self.owner.models.config(backend))
+            config = self.owner.chat_config(backend) if backend=='codex' else self.owner.models.config(backend)
+            client = self.factory(backend,config)
             with self.lock:
                 if cancel.is_set() or self.closed:
                     client.close(); return None
